@@ -1,0 +1,206 @@
+{
+  "name": "flowsight",
+  "displayName": "FlowSight — C/C++ Live Call & Callback Lens",
+  "description": "Source Insight-style cursor-driven call graph, zero-build MCU/Linux/C++ implicit callback stitching, worst-case stack (WCS) analysis, and porting boundary extractor.",
+  "version": "0.1.0",
+  "publisher": "zenghuiJIA",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ZenghuiJIA/FlowSight-vscode-tools.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "C",
+    "C++",
+    "Embedded",
+    "Linux Kernel",
+    "Call Graph",
+    "Source Insight",
+    "Stack Usage"
+  ],
+  "activationEvents": [
+    "onLanguage:c",
+    "onLanguage:cpp",
+    "workspaceContains:**/*.c",
+    "workspaceContains:**/*.cpp",
+    "workspaceContains:**/*.uvprojx",
+    "workspaceContains:**/Kbuild",
+    "onView:flowsight.entriesView",
+    "onView:flowsight.bottomRelationView"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "flowsight",
+          "title": "FlowSight",
+          "icon": "resources/flowsight-icon.svg"
+        }
+      ],
+      "panel": [
+        {
+          "id": "flowsight-panel",
+          "title": "FlowSight Relation",
+          "icon": "resources/flowsight-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "flowsight": [
+        {
+          "id": "flowsight.entriesView",
+          "name": "Feature Entries & Target"
+        }
+      ],
+      "flowsight-panel": [
+        {
+          "type": "webview",
+          "id": "flowsight.bottomRelationView",
+          "name": "Live Call Relation"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "flowsight.toggleLiveRelation",
+        "title": "FlowSight: Toggle Live Relation Graph (Side Split)",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "flowsight.dockBottom",
+        "title": "FlowSight: Dock Relation Graph in Bottom Panel"
+      },
+      {
+        "command": "flowsight.openStudio",
+        "title": "FlowSight: Open Architecture & Porting Studio",
+        "icon": "$(project)"
+      },
+      {
+        "command": "flowsight.toggleLock",
+        "title": "FlowSight: Lock / Unlock Relation Focus",
+        "icon": "$(lock)"
+      },
+      {
+        "command": "flowsight.searchSymbol",
+        "title": "FlowSight: Search Symbol & Trace Call Chain",
+        "icon": "$(search)"
+      },
+      {
+        "command": "flowsight.switchTarget",
+        "title": "FlowSight: Switch Build Target"
+      },
+      {
+        "command": "flowsight.synthesizeCdb",
+        "title": "FlowSight: Generate Virtual compile_commands.json (Zero-Build)"
+      },
+      {
+        "command": "flowsight.reindex",
+        "title": "FlowSight: Reindex Workspace",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "flowsight.openSymbolInGraph",
+        "title": "FlowSight: Open Symbol in Relation Graph"
+      },
+      {
+        "command": "flowsight.exportPortingBundle",
+        "title": "FlowSight: Export Porting Package"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "flowsight.toggleLiveRelation",
+          "when": "editorLangId == c || editorLangId == cpp",
+          "group": "navigation"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "flowsight.searchSymbol",
+          "when": "view == flowsight.entriesView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "flowsight.reindex",
+          "when": "view == flowsight.entriesView",
+          "group": "navigation@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "flowsight.toggleLiveRelation",
+          "when": "editorLangId == c || editorLangId == cpp",
+          "group": "navigation"
+        },
+        {
+          "command": "flowsight.openStudio",
+          "when": "editorLangId == c || editorLangId == cpp",
+          "group": "navigation"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "flowsight.toggleLiveRelation",
+        "key": "alt+r",
+        "when": "editorTextFocus && (editorLangId == c || editorLangId == cpp)"
+      },
+      {
+        "command": "flowsight.toggleLock",
+        "key": "alt+l",
+        "when": "editorTextFocus && (editorLangId == c || editorLangId == cpp)"
+      }
+    ],
+    "configuration": {
+      "title": "FlowSight",
+      "properties": {
+        "flowsight.enableCodeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show FlowSight call count, callback provenance, and stack frame CodeLens above C/C++ functions."
+        },
+        "flowsight.enableLspEnrichment": {
+          "type": "boolean",
+          "default": true,
+          "description": "Merge active clangd / C++ LSP CallHierarchy results into FlowSight graphs when available."
+        },
+        "flowsight.followCursorDebounceMs": {
+          "type": "number",
+          "default": 120,
+          "minimum": 40,
+          "maximum": 1000,
+          "description": "Debounce interval (ms) for Source Insight-style cursor-following relation updates."
+        },
+        "flowsight.defaultDockMode": {
+          "type": "string",
+          "enum": [
+            "beside",
+            "bottom"
+          ],
+          "default": "beside",
+          "description": "Default location for the live relation graph: right-side split editor or bottom panel."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.0",
+    "typescript": "^5.7.0"
+  }
+}
