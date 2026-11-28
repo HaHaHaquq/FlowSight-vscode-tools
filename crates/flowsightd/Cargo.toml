@@ -1,0 +1,15 @@
+[package]
+name = "flowsightd"
+version.workspace = true
+edition.workspace = true
+description = "Persistent JSON-RPC 2.0 daemon for FlowSight VS Code extension"
+
+[[bin]]
+name = "flowsightd"
+path = "src/main.rs"
+
+[dependencies]
+flowsight-core = { path = "../flowsight-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1.10"

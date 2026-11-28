@@ -1,0 +1,34 @@
+# Plans & AI agent instruction docs (keep local only)
+AGENTS.md
+IMPLEMENTATION_PLAN.md
+*.plan.md
+PLAN*.md
+
+# Rust build outputs
+/target/
+**/target/
+**/*.rs.bk
+
+# Node / Webview / Extension build outputs
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+out/
+**/out/
+extension/out/
+extension/bin/
+extension/media/
+webview-ui/dist/
+*.vsix
+.vscode-test/
+
+# Local caches, exported bundles & logs
+.cache/
+.flowsight/
+exported_ports/
+*.log
+*.su
+*.tmp
+.DS_Store
+Thumbs.db

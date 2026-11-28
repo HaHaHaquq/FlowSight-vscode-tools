@@ -1,0 +1,13 @@
+{
+  "name": "flowsight-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build:daemon": "cargo build --release -p flowsightd",
+    "build:webview": "npm --prefix webview-ui run build",
+    "build:ext": "npm --prefix extension run compile",
+    "build": "npm run build:daemon && npm run build:webview && npm run build:ext",
+    "test:rust": "cargo test --workspace",
+    "package": "bash scripts/build-vsix.sh"
+  }
+}
