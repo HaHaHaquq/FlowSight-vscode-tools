@@ -1,0 +1,823 @@
+use crate::preprocessor::eval_const_expr;
+use crate::project_db::{is_ignored_dir_name, normalize_slash, read_text_auto};
+use crate::symbol_graph::{edge_to_dto, SymbolGraph};
+use crate::types::{
+    is_os_kernel_api, ArchLayer, ConfigMacroDto, CoreFileItemDto, DomainProfile, EdgeKind,
+    FeatureChainResponse, FlowStepDto, GlobalVarDto, HalInterfaceItemDto, PortingBoundaryDto,
+    PortingBundleResponse, StackMetricsDto, StateMachineStepDto, StateMachineTimelineDto,
+    SymbolNodeDto, WorkspaceProjectModel,
+};
+use regex::Regex;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
+use walkdir::WalkDir;
+
+/// Scan `.su` (GCC `-fstack-usage`) files inside the workspace / build directory.
+pub fn scan_su_stack_usage_files(root: &Path) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    let re_su = Regex::new(r":([a-zA-Z_]\w*)\s+(\d+)\s+(?:static|dynamic|bounded)").unwrap();
+
+    for entry in WalkDir::new(root)
+        .max_depth(5)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            e.depth() == 0
+                || !e.file_type().is_dir()
+                || (!name.starts_with('.') && name != "node_modules" && name != "target")
+        })
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry.path().extension().and_then(|s| s.to_str()) == Some("su") {
+            if let Some(txt) = read_text_auto(entry.path()) {
+                for line in txt.lines() {
+                    if let Some(caps) = re_su.captures(line) {
+                        if let Ok(bytes) = caps[2].parse::<u32>() {
+                            map.insert(caps[1].to_string(), bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn parse_su_text(su_text: &str) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    let re1 = Regex::new(r":([a-zA-Z_]\w*)\s+(\d+)\s+(?:static|dynamic|bounded)").unwrap();
+    let re2 = Regex::new(r"^([a-zA-Z_]\w*)\s+(\d+)\b").unwrap();
+    for line in su_text.lines() {
+        let t = line.trim();
+        if let Some(caps) = re1.captures(t).or_else(|| re2.captures(t)) {
+            if let Ok(b) = caps[2].parse::<u32>() {
+                map.insert(caps[1].to_string(), b);
+            }
+        }
+    }
+    map
+}
+
+/// Build complete Studio FeatureChainResponse centered on `root_symbol_id`.
+pub fn build_feature_chain(
+    graph: &SymbolGraph,
+    model: &WorkspaceProjectModel,
+    root_symbol_id: &str,
+    max_depth: usize,
+    max_nodes: usize,
+    layer_overrides: &HashMap<String, ArchLayer>,
+    extra_su_stacks: &HashMap<String, u32>,
+) -> Result<FeatureChainResponse, String> {
+    let root_node = graph
+        .nodes
+        .get(root_symbol_id)
+        .ok_or_else(|| format!("Symbol not found: {}", root_symbol_id))?;
+
+    // Collect subgraph nodes: 1 hop upstream (if not main) + downstream BFS up to max_depth/max_nodes
+    let mut collected_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    seen.insert(root_symbol_id.to_string());
+    collected_ids.push(root_symbol_id.to_string());
+
+    if root_node.name != "main" {
+        if let Some(in_eids) = graph.incoming.get(root_symbol_id) {
+            for eid in in_eids.iter().take(4) {
+                if let Some(e) = graph.edges.get(eid) {
+                    if seen.insert(e.source.clone()) {
+                        collected_ids.push(e.source.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut q: VecDeque<(String, usize)> = VecDeque::from([(root_symbol_id.to_string(), 0)]);
+    while let Some((curr, depth)) = q.pop_front() {
+        if depth >= max_depth || collected_ids.len() >= max_nodes {
+            continue;
+        }
+        if let Some(out_eids) = graph.outgoing.get(&curr) {
+            for eid in out_eids {
+                if let Some(e) = graph.edges.get(eid) {
+                    if seen.insert(e.target.clone()) {
+                        collected_ids.push(e.target.clone());
+                        q.push_back((e.target.clone(), depth + 1));
+                        if collected_ids.len() >= max_nodes {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut nodes: Vec<SymbolNodeDto> = collected_ids
+        .iter()
+        .filter_map(|id| {
+            let mut n = graph.nodes.get(id)?.clone();
+            if let Some(ov) = layer_overrides.get(id) {
+                n.layer = *ov;
+            }
+            if let Some(&su_b) = extra_su_stacks.get(&n.name) {
+                n.stack_bytes = su_b;
+            }
+            Some(n)
+        })
+        .collect();
+
+    let node_map: HashMap<String, SymbolNodeDto> =
+        nodes.iter().map(|n| (n.id.clone(), n.clone())).collect();
+
+    let edges: Vec<_> = graph
+        .edges
+        .values()
+        .filter(|e| seen.contains(&e.source) && seen.contains(&e.target))
+        .map(edge_to_dto)
+        .collect();
+
+    let stack_metrics = compute_stack_metrics(
+        graph,
+        model,
+        root_symbol_id,
+        &collected_ids,
+        &node_map,
+        &edges,
+        extra_su_stacks.len(),
+    );
+
+    let (porting_boundary, data_relays) =
+        compute_porting_boundary(graph, model, &collected_ids, &node_map, &edges);
+
+    let state_machines = extract_state_machines(graph, &collected_ids, &edges);
+    let static_flow_outline = build_flow_outline(root_symbol_id, &nodes, &edges);
+
+    nodes.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line_start.cmp(&b.line_start)));
+
+    Ok(FeatureChainResponse {
+        domain_profile: graph.domain_profile,
+        root_symbol_id: root_symbol_id.to_string(),
+        entry_name: root_node.name.clone(),
+        summary: root_node.brief.clone(),
+        nodes,
+        edges,
+        stack_metrics,
+        porting_boundary,
+        static_flow_outline,
+        state_machines,
+        data_relays,
+    })
+}
+
+fn compute_stack_metrics(
+    graph: &SymbolGraph,
+    model: &WorkspaceProjectModel,
+    root_id: &str,
+    node_ids: &[String],
+    node_map: &HashMap<String, SymbolNodeDto>,
+    edges: &[crate::types::RelationEdgeDto],
+    extra_su_cnt: usize,
+) -> StackMetricsDto {
+    let mut adj: HashMap<String, Vec<&crate::types::RelationEdgeDto>> = HashMap::new();
+    for id in node_ids {
+        adj.insert(id.clone(), Vec::new());
+    }
+    for e in edges {
+        if let Some(v) = adj.get_mut(&e.source) {
+            v.push(e);
+        }
+    }
+
+    // DFS cycle detection
+    let mut color: HashMap<String, u8> = HashMap::new();
+    let mut trace: Vec<String> = Vec::new();
+    let mut rec_nodes: HashSet<String> = HashSet::new();
+    let mut rec_edges: HashSet<String> = HashSet::new();
+
+    fn dfs_cycle(
+        u: &str,
+        adj: &HashMap<String, Vec<&crate::types::RelationEdgeDto>>,
+        color: &mut HashMap<String, u8>,
+        trace: &mut Vec<String>,
+        rec_nodes: &mut HashSet<String>,
+        rec_edges: &mut HashSet<String>,
+    ) {
+        color.insert(u.to_string(), 1);
+        trace.push(u.to_string());
+        if let Some(list) = adj.get(u) {
+            for e in list {
+                let c = *color.get(&e.target).unwrap_or(&0);
+                if c == 1 {
+                    rec_edges.insert(e.id.clone());
+                    if let Some(pos) = trace.iter().position(|x| x == &e.target) {
+                        for item in &trace[pos..] {
+                            rec_nodes.insert(item.clone());
+                        }
+                    }
+                } else if c == 0 {
+                    dfs_cycle(&e.target, adj, color, trace, rec_nodes, rec_edges);
+                }
+            }
+        }
+        trace.pop();
+        color.insert(u.to_string(), 2);
+    }
+
+    dfs_cycle(root_id, &adj, &mut color, &mut trace, &mut rec_nodes, &mut rec_edges);
+    for id in node_ids {
+        if *color.get(id).unwrap_or(&0) == 0 {
+            dfs_cycle(id, &adj, &mut color, &mut trace, &mut rec_nodes, &mut rec_edges);
+        }
+    }
+
+    #[derive(Clone)]
+    struct PathRes {
+        stack: u32,
+        depth: usize,
+        nodes: Vec<String>,
+        edges: Vec<String>,
+    }
+
+    fn best_from(
+        u: &str,
+        adj: &HashMap<String, Vec<&crate::types::RelationEdgeDto>>,
+        node_map: &HashMap<String, SymbolNodeDto>,
+        on_path: &mut HashSet<String>,
+    ) -> PathRes {
+        let self_stk = node_map.get(u).map(|n| n.stack_bytes).unwrap_or(0);
+        on_path.insert(u.to_string());
+        let mut best_child = PathRes {
+            stack: 0,
+            depth: 0,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        if let Some(list) = adj.get(u) {
+            for e in list {
+                if on_path.contains(&e.target) {
+                    continue;
+                }
+                let r = best_from(&e.target, adj, node_map, on_path);
+                if r.stack > best_child.stack
+                    || (r.stack == best_child.stack && r.depth > best_child.depth)
+                {
+                    let mut ep = vec![e.id.clone()];
+                    ep.extend(r.edges);
+                    best_child = PathRes {
+                        stack: r.stack,
+                        depth: r.depth,
+                        nodes: r.nodes,
+                        edges: ep,
+                    };
+                }
+            }
+        }
+        on_path.remove(u);
+        let mut np = vec![u.to_string()];
+        np.extend(best_child.nodes);
+        PathRes {
+            stack: self_stk.saturating_add(best_child.stack),
+            depth: 1 + best_child.depth,
+            nodes: np,
+            edges: best_child.edges,
+        }
+    }
+
+    let mut on_path = HashSet::new();
+    let best = best_from(root_id, &adj, node_map, &mut on_path);
+
+    let large_stack_node_ids: Vec<String> = node_ids
+        .iter()
+        .filter(|id| {
+            node_map
+                .get(*id)
+                .map(|n| !n.stack_warnings.is_empty() || n.stack_bytes >= 256)
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+
+    let os_apis_used: Vec<String> = node_ids
+        .iter()
+        .filter_map(|id| node_map.get(id))
+        .filter(|n| is_os_kernel_api(&n.name))
+        .map(|n| n.name.clone())
+        .collect();
+
+    let rtos_stk = graph.rtos_task_stacks.get(root_id).copied();
+    let is_rtos = rtos_stk.is_some() || !os_apis_used.is_empty();
+
+    let (runtime_req, stack_kind, budget_bytes, budget_label) =
+        if graph.domain_profile == DomainProfile::LinuxKernel {
+            (
+                "LINUX_KERNEL_CONTEXT".to_string(),
+                "KERNEL_THREAD_STACK".to_string(),
+                8192u32,
+                "Linux 内核线程栈上限 (8KB / 单帧警戒 1024B)".to_string(),
+            )
+        } else if is_rtos {
+            let b = rtos_stk.unwrap_or(2048);
+            (
+                "RTOS_REQUIRED".to_string(),
+                "PSP_RTOS_TASK".to_string(),
+                b,
+                format!("RTOS 任务分配栈 (PSP: {} B)", b),
+            )
+        } else {
+            let msp = model
+                .active_target()
+                .and_then(|t| t.msp_stack_bytes)
+                .unwrap_or(1024);
+            let src = model
+                .active_target()
+                .and_then(|t| t.msp_stack_source.clone())
+                .unwrap_or_else(|| format!("裸机主栈基准 (MSP: {} B)", msp));
+            (
+                "BARE_METAL_READY".to_string(),
+                "MSP_BARE_METAL".to_string(),
+                msp,
+                src,
+            )
+        };
+
+    let usage_pct = ((best.stack as f64 / budget_bytes.max(1) as f64) * 1000.0).round() / 10.0;
+    let overflow_risk = if !rec_nodes.is_empty() || usage_pct >= 85.0 {
+        "CRITICAL"
+    } else if usage_pct >= 60.0 {
+        "WARNING"
+    } else {
+        "SAFE"
+    }
+    .to_string();
+
+    let has_rec = !rec_nodes.is_empty();
+    StackMetricsDto {
+        max_stack_bytes: best.stack,
+        max_depth: best.depth,
+        critical_path_node_ids: best.nodes,
+        critical_path_edge_ids: best.edges,
+        large_stack_node_ids,
+        recursion_node_ids: rec_nodes.into_iter().collect(),
+        recursion_edge_ids: rec_edges.into_iter().collect(),
+        has_recursion: has_rec,
+        runtime_req,
+        os_apis_used,
+        stack_kind,
+        budget_stack_bytes: budget_bytes,
+        budget_source_label: budget_label,
+        budget_usage_percent: usage_pct,
+        overflow_risk,
+        su_calibrated_count: graph.su_calibrated_count + extra_su_cnt,
+    }
+}
+
+fn compute_porting_boundary(
+    graph: &SymbolGraph,
+    model: &WorkspaceProjectModel,
+    node_ids: &[String],
+    node_map: &HashMap<String, SymbolNodeDto>,
+    edges: &[crate::types::RelationEdgeDto],
+) -> (PortingBoundaryDto, Vec<GlobalVarDto>) {
+    let mut file_roles: HashMap<String, (String, usize)> = HashMap::new();
+    let mut hal_map: HashMap<String, (SymbolNodeDto, Vec<String>, EdgeKind)> = HashMap::new();
+    let mut used_globals: HashSet<String> = HashSet::new();
+    let mut heap_call_node_ids: Vec<String> = Vec::new();
+
+    for id in node_ids {
+        let Some(node) = node_map.get(id) else {
+            continue;
+        };
+        for g in &node.reads_globals {
+            used_globals.insert(g.clone());
+        }
+        for g in &node.writes_globals {
+            used_globals.insert(g.clone());
+        }
+        if node.calls_heap {
+            heap_call_node_ids.push(id.clone());
+        }
+        if node.layer == ArchLayer::Hal || node.is_external {
+            hal_map.insert(id.clone(), (node.clone(), Vec::new(), EdgeKind::Direct));
+        } else if !node.file.is_empty() {
+            let role = if node.layer == ArchLayer::App {
+                "APP_REF"
+            } else {
+                "CORE"
+            };
+            file_roles
+                .entry(node.file.clone())
+                .and_modify(|(r, cnt)| {
+                    *cnt += 1;
+                    if role == "CORE" {
+                        *r = "CORE".to_string();
+                    }
+                })
+                .or_insert_with(|| (role.to_string(), 1));
+        }
+    }
+
+    // Transitive #include closure from core/app files
+    let mut queue: VecDeque<String> = file_roles.keys().cloned().collect();
+    let mut visited_files: HashSet<String> = queue.iter().cloned().collect();
+    while let Some(cur) = queue.pop_front() {
+        if let Some(incs) = graph.file_includes_resolved.get(&cur) {
+            for inc in incs {
+                if visited_files.insert(inc.clone()) {
+                    queue.push_back(inc.clone());
+                    file_roles
+                        .entry(inc.clone())
+                        .or_insert_with(|| ("HEADER".to_string(), 0));
+                }
+            }
+        }
+    }
+
+    for e in edges {
+        if let Some((_hal_n, callers, via_kind)) = hal_map.get_mut(&e.target) {
+            if let Some(src_n) = node_map.get(&e.source) {
+                if src_n.layer != ArchLayer::Hal && !callers.contains(&src_n.name) {
+                    callers.push(src_n.name.clone());
+                    if e.kind != EdgeKind::Direct {
+                        *via_kind = e.kind;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut core_files_to_copy: Vec<CoreFileItemDto> = file_roles
+        .into_iter()
+        .map(|(file, (role, function_count))| CoreFileItemDto {
+            abs_path: normalize_slash(&model.root_dir.join(&file)),
+            file,
+            role,
+            function_count,
+        })
+        .collect();
+    core_files_to_copy.sort_by(|a, b| a.role.cmp(&b.role).then_with(|| a.file.cmp(&b.file)));
+
+    let hal_interfaces_to_replace: Vec<HalInterfaceItemDto> = hal_map
+        .into_values()
+        .map(|(node, called_by, via_kind)| HalInterfaceItemDto {
+            node,
+            called_by,
+            via_kind,
+        })
+        .collect();
+
+    let mut globals_used = Vec::new();
+    let mut total_static_ram_bytes = 0u32;
+
+    for gname in used_globals {
+        if let Some(g) = graph.globals_by_name.get(&gname) {
+            let mut visited = HashSet::new();
+            let elem = crate::ast_parser::sizeof_c_type(
+                &g.base_type,
+                g.is_ptr,
+                graph.arch_bits,
+                &graph.type_map,
+                &mut visited,
+            );
+            let cnt: u32 = g
+                .array_dims
+                .iter()
+                .map(|d| {
+                    eval_const_expr(d, &graph.const_map)
+                        .unwrap_or(1)
+                        .max(1) as u32
+                })
+                .product::<u32>()
+                .max(1);
+            let bytes = elem.saturating_mul(cnt);
+            total_static_ram_bytes = total_static_ram_bytes.saturating_add(bytes);
+
+            let mut readers = Vec::new();
+            let mut writers = Vec::new();
+            let mut has_isr_or_init_writer = false;
+            let mut has_runtime_reader = false;
+            for id in node_ids {
+                if let Some(n) = node_map.get(id) {
+                    if n.writes_globals.contains(&gname) {
+                        writers.push(n.name.clone());
+                        if n.is_isr || n.name.to_ascii_lowercase().contains("init") {
+                            has_isr_or_init_writer = true;
+                        }
+                    }
+                    if n.reads_globals.contains(&gname) {
+                        readers.push(n.name.clone());
+                        if !n.is_isr && !n.name.to_ascii_lowercase().contains("init") {
+                            has_runtime_reader = true;
+                        }
+                    }
+                }
+            }
+
+            globals_used.push(GlobalVarDto {
+                name: g.name.clone(),
+                type_str: g.type_str.clone(),
+                bytes,
+                file: g.rel_file.clone(),
+                line: g.line,
+                is_static: g.is_static,
+                section: ".bss/.data".to_string(),
+                readers,
+                writers,
+                is_cross_context: has_isr_or_init_writer && has_runtime_reader,
+            });
+        }
+    }
+
+    let config_macros: Vec<ConfigMacroDto> = model
+        .active_target()
+        .map(|t| {
+            t.defines
+                .iter()
+                .take(24)
+                .map(|(k, v)| ConfigMacroDto {
+                    name: k.clone(),
+                    default_val: v.clone().unwrap_or_else(|| "1".to_string()),
+                    file: t
+                        .project_file
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Project Config")
+                        .to_string(),
+                    purpose: format!("构建目标宏 ({})", t.name),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let data_relays: Vec<GlobalVarDto> = globals_used
+        .iter()
+        .filter(|g| g.readers.len() + g.writers.len() >= 2)
+        .take(10)
+        .cloned()
+        .collect();
+
+    (
+        PortingBoundaryDto {
+            core_files_to_copy,
+            hal_interfaces_to_replace,
+            globals_used,
+            total_static_ram_bytes,
+            heap_call_node_ids,
+            config_macros,
+        },
+        data_relays,
+    )
+}
+
+fn extract_state_machines(
+    graph: &SymbolGraph,
+    node_ids: &[String],
+    edges: &[crate::types::RelationEdgeDto],
+) -> Vec<StateMachineTimelineDto> {
+    let mut out = Vec::new();
+    for id in node_ids {
+        let Some(fm) = graph.func_meta.get(id) else {
+            continue;
+        };
+        if !fm.has_switch || fm.switch_cases.len() < 2 {
+            continue;
+        }
+        let fn_edges: Vec<&crate::types::RelationEdgeDto> =
+            edges.iter().filter(|e| e.source == *id).collect();
+        let steps: Vec<StateMachineStepDto> = fm
+            .switch_cases
+            .iter()
+            .map(|case_name| {
+                let mut triggered = Vec::new();
+                for e in &fn_edges {
+                    if e.conditions
+                        .iter()
+                        .any(|c| c.contains(case_name))
+                        && !triggered.contains(&e.target)
+                    {
+                        triggered.push(e.target.clone());
+                    }
+                }
+                StateMachineStepDto {
+                    state_name: case_name.clone(),
+                    line: fm.line_start,
+                    triggered_node_ids: triggered,
+                }
+            })
+            .collect();
+        out.push(StateMachineTimelineDto {
+            owner_fn_id: id.clone(),
+            owner_fn_name: fm.name.clone(),
+            switch_expr: fm.switch_expr.clone().unwrap_or_else(|| "state".to_string()),
+            steps,
+        });
+    }
+    out
+}
+
+fn build_flow_outline(
+    root_id: &str,
+    nodes: &[SymbolNodeDto],
+    edges: &[crate::types::RelationEdgeDto],
+) -> Vec<FlowStepDto> {
+    let mut steps = Vec::new();
+    let mut seen = HashSet::new();
+    let node_map: HashMap<&str, &SymbolNodeDto> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut order = Vec::new();
+
+    let mut q = VecDeque::from([root_id.to_string()]);
+    seen.insert(root_id.to_string());
+    while let Some(c) = q.pop_front() {
+        order.push(c.clone());
+        if order.len() >= 10 {
+            break;
+        }
+        for e in edges.iter().filter(|e| e.source == c) {
+            if seen.insert(e.target.clone()) {
+                q.push_back(e.target.clone());
+            }
+        }
+    }
+
+    for (idx, sid) in order.into_iter().enumerate() {
+        if let Some(n) = node_map.get(sid.as_str()) {
+            let tag = if n.layer == ArchLayer::Hal {
+                "HAL"
+            } else if n.is_callback || n.is_isr {
+                "CALLBACK"
+            } else if n.has_state_machine {
+                "FSM"
+            } else {
+                "INIT"
+            };
+            steps.push(FlowStepDto {
+                id: format!("flow_{}", idx),
+                stage: format!("步骤 {}", idx + 1),
+                title: format!("{}()", n.name),
+                node_id: sid,
+                detail: n.brief.clone(),
+                tag: tag.to_string(),
+            });
+        }
+    }
+    steps
+}
+
+pub fn generate_porting_bundle(
+    graph: &SymbolGraph,
+    model: &WorkspaceProjectModel,
+    root_symbol_id: &str,
+    layer_overrides: &HashMap<String, ArchLayer>,
+    export_dir: Option<&Path>,
+) -> Result<PortingBundleResponse, String> {
+    let chain = build_feature_chain(
+        graph,
+        model,
+        root_symbol_id,
+        6,
+        64,
+        layer_overrides,
+        &HashMap::new(),
+    )?;
+    let feat_slug = chain.entry_name.to_ascii_lowercase();
+    let adapter_file_name = format!("port_{}_adapter.c", feat_slug);
+
+    let header_includes: String = chain
+        .porting_boundary
+        .core_files_to_copy
+        .iter()
+        .filter(|f| f.file.ends_with(".h") || f.file.ends_with(".hpp"))
+        .map(|f| {
+            let fname = Path::new(&f.file)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&f.file);
+            format!("#include \"{}\"", fname)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let stubs: String = chain
+        .porting_boundary
+        .hal_interfaces_to_replace
+        .iter()
+        .map(|h| {
+            let clean_sig = h
+                .node
+                .signature
+                .replace("__WEAK ", "")
+                .replace("__weak ", "")
+                .replace("static ", "");
+            let is_void = clean_sig.trim_start().starts_with("void ")
+                && !clean_sig.trim_start().starts_with("void *");
+            format!(
+                "/**\n * @brief [移植接口] {}\n * @note  原位置: {}:{}\n * @caller {}\n */\n{}\n{{\n    /* TODO: 在目标平台实现底层硬件/OS适配 */\n{}\n}}",
+                h.node.brief,
+                h.node.file,
+                h.node.line_start,
+                if h.called_by.is_empty() { "顶层/异步触发".to_string() } else { h.called_by.join(", ") },
+                clean_sig,
+                if is_void { "    return;" } else { "    return 0;" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let adapter_code = format!(
+        "/**\n * @file {}\n * @brief FlowSight 自动生成的 [{}] 跨平台移植适配层骨架\n * @stack WCS ~{} Bytes | Static RAM {} Bytes\n */\n\n#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n{}\n\n{}\n",
+        adapter_file_name,
+        chain.entry_name,
+        chain.stack_metrics.max_stack_bytes,
+        chain.porting_boundary.total_static_ram_bytes,
+        header_includes,
+        if stubs.is_empty() {
+            "/* 无外部 HAL/OS 依赖接口 */".to_string()
+        } else {
+            stubs
+        }
+    );
+
+    let files_md: String = chain
+        .porting_boundary
+        .core_files_to_copy
+        .iter()
+        .map(|f| format!("- `[{}]` `{}` ({} 个函数)", f.role, f.file, f.function_count))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let hal_md: String = chain
+        .porting_boundary
+        .hal_interfaces_to_replace
+        .iter()
+        .map(|h| format!("- `{}` (被 `{}` 调用)", h.node.signature, h.called_by.join(", ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let porting_checklist_md = format!(
+        "# {} 跨平台移植边界清单\n\n- **领域模式**: `{:?}`\n- **最坏峰值栈深 (WCS)**: `{} Bytes` (深度 {} 层, 风险 `{}`)\n- **静态 RAM (.bss/.data)**: `{} Bytes`\n- **运行环境**: `{}`\n\n## 1. 必拷源码与头文件闭包\n{}\n\n## 2. 需适配底层接口\n{}\n",
+        chain.entry_name,
+        chain.domain_profile,
+        chain.stack_metrics.max_stack_bytes,
+        chain.stack_metrics.max_depth,
+        chain.stack_metrics.overflow_risk,
+        chain.porting_boundary.total_static_ram_bytes,
+        chain.stack_metrics.runtime_req,
+        files_md,
+        if hal_md.is_empty() { "- 无" } else { &hal_md }
+    );
+
+    let ai_prompt_text = format!(
+        "你是一名资深系统与嵌入式架构师。请基于 FlowSight 提取的调用与移植分析结果，给出【设计思路梳理】与【跨平台移植方案】：\n\n{}\n\n### 关键源码切片\n{}",
+        porting_checklist_md,
+        chain
+            .nodes
+            .iter()
+            .filter(|n| !n.is_external && !n.snippet.is_empty())
+            .take(6)
+            .map(|n| format!("#### {} ({}:{})\n```c\n{}\n```", n.name, n.file, n.line_start, n.snippet))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+
+    let mut copied_files = Vec::new();
+    let mut exported_dir_str = None;
+    if let Some(dest_dir) = export_dir {
+        fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+        for cf in &chain.porting_boundary.core_files_to_copy {
+            let src_disk = model.root_dir.join(&cf.file);
+            if src_disk.is_file() {
+                let dst = dest_dir.join(&cf.file);
+                if let Some(p) = dst.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                if fs::copy(&src_disk, &dst).is_ok() {
+                    copied_files.push(cf.file.clone());
+                }
+            }
+        }
+        let adp = dest_dir.join(&adapter_file_name);
+        fs::write(&adp, &adapter_code).map_err(|e| e.to_string())?;
+        copied_files.push(adapter_file_name.clone());
+
+        let mdp = dest_dir.join("PORTING_CHECKLIST.md");
+        fs::write(&mdp, &porting_checklist_md).map_err(|e| e.to_string())?;
+        copied_files.push("PORTING_CHECKLIST.md".to_string());
+        exported_dir_str = Some(normalize_slash(dest_dir));
+    }
+
+    let _ = is_ignored_dir_name("");
+
+    Ok(PortingBundleResponse {
+        ok: true,
+        adapter_file_name,
+        adapter_code,
+        porting_checklist_md,
+        ai_prompt_text,
+        exported_dir: exported_dir_str,
+        copied_files,
+    })
+}
