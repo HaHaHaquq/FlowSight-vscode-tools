@@ -1,0 +1,100 @@
+name: Build & Release FlowSight VSIX
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-rust:
+    name: Rust Core & Daemon Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+
+  build-linux-daemon:
+    name: Build flowsightd (Linux x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p flowsightd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowsightd-linux-x64
+          path: target/release/flowsightd
+
+  build-windows-daemon:
+    name: Build flowsightd (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p flowsightd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowsightd-win32-x64
+          path: target/release/flowsightd.exe
+
+  package-vsix:
+    name: Package Multi-Platform VSIX
+    needs: [test-rust, build-linux-daemon, build-windows-daemon]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download Linux & Windows Rust Daemons
+        uses: actions/download-artifact@v4
+        with:
+          path: extension/bin
+          pattern: flowsightd-*
+
+      - name: Arrange Platform Binary Layout
+        run: |
+          mkdir -p extension/bin/linux-x64 extension/bin/win32-x64
+          mv extension/bin/flowsightd-linux-x64/flowsightd extension/bin/linux-x64/flowsightd
+          chmod +x extension/bin/linux-x64/flowsightd
+          mv extension/bin/flowsightd-win32-x64/flowsightd.exe extension/bin/win32-x64/flowsightd.exe
+          rmdir extension/bin/flowsightd-linux-x64 extension/bin/flowsightd-win32-x64
+
+      - name: Install & Build Webview UI
+        run: |
+          npm --prefix webview-ui ci
+          npm --prefix webview-ui run build
+
+      - name: Install & Compile Extension
+        run: |
+          npm --prefix extension ci
+          npm --prefix extension run compile
+
+      - name: Package Universal VSIX (Linux + Windows)
+        run: |
+          VERSION=$(node -e "console.log(require('./extension/package.json').version)")
+          (cd extension && npx vsce package --no-dependencies -o "../flowsight-${VERSION}-linux-win32.vsix")
+
+      - name: Upload VSIX Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowsight-vsix
+          path: "*.vsix"
+
+      - name: Create GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: "*.vsix"
+          generate_release_notes: true

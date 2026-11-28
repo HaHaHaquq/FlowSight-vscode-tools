@@ -1813,8 +1813,9 @@ fn primitive_size(t: &str, ptr_sz: u32) -> Option<u32> {
 
 fn compact_expr(s: &str) -> String {
     let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if joined.len() > 140 {
-        format!("{}...", &joined[..137])
+    if joined.chars().count() > 140 {
+        let prefix: String = joined.chars().take(137).collect();
+        format!("{}...", prefix)
     } else {
         joined
     }

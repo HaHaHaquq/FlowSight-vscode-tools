@@ -139,88 +139,105 @@ impl SymbolGraph {
         let func_meta_ref: HashMap<String, &FuncSummary> =
             func_meta.iter().map(|(k, v)| (k.clone(), v)).collect();
 
+        let transitive_cache: std::cell::RefCell<HashMap<String, HashSet<String>>> =
+            std::cell::RefCell::new(HashMap::new());
+        let resolve_cache: std::cell::RefCell<HashMap<(String, String, Option<String>), Option<String>>> =
+            std::cell::RefCell::new(HashMap::new());
+
         let resolve_callee = |caller_file: &str, callee_name: &str, qualifier: Option<&str>| -> Option<String> {
-            // Level 1: TU-local static or same-file function
+            // Level 1: TU-local static or same-file function (fast O(1) lookup, no allocation if absent)
             if qualifier.is_none() {
                 if let Some(local_sid) = tu_name_lookup.get(&(caller_file.to_string(), callee_name.to_string())) {
                     return Some(local_sid.clone());
                 }
             }
 
-            let candidates = name_to_ids.get(callee_name)?;
-            // Filter out other files' `static` functions (100% TU isolation!)
-            let visible: Vec<&String> = candidates
-                .iter()
-                .filter(|id| {
-                    let Some(fm) = func_meta_ref.get(*id) else {
-                        return false;
-                    };
-                    if fm.is_static && fm.rel_file != caller_file {
-                        return false;
-                    }
-                    if let Some(q) = qualifier {
-                        if let Some(ref cls) = fm.class_name {
-                            if cls != q && !fm.qualified_name.starts_with(q) {
-                                return false;
-                            }
-                        }
-                    }
-                    true
-                })
-                .collect();
-
-            if visible.is_empty() {
-                return None;
-            }
-            if visible.len() == 1 {
-                return Some(visible[0].clone());
+            let cache_key = (
+                caller_file.to_string(),
+                callee_name.to_string(),
+                qualifier.map(|s| s.to_string()),
+            );
+            if let Some(cached) = resolve_cache.borrow().get(&cache_key) {
+                return cached.clone();
             }
 
-            // Collect transitive #include headers of caller_file (Level 2)
-            let included_headers = collect_transitive_headers(caller_file, &file_includes_resolved);
-
-            let mut scored: Vec<(&String, i32)> = visible
-                .into_iter()
-                .map(|sid| {
-                    let fm = func_meta_ref.get(sid).unwrap();
-                    let mut score = 0i32;
-
-                    // Target active source bonus
-                    if active_sources.contains(&fm.rel_file) {
-                        score += 50;
-                    }
-                    // Strong implementation beats __weak
-                    if !fm.is_weak {
-                        score += 40;
-                    }
-                    // Header-Contract: header matching candidate stem or declaring callee_name is included
-                    let cand_stem = Path::new(&fm.rel_file)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    for inc_h in &included_headers {
-                        if let Some(decls) = header_decls.get(inc_h) {
-                            if decls.contains(callee_name) {
-                                score += 60;
-                                break;
+            let computed = (|| -> Option<String> {
+                let candidates = name_to_ids.get(callee_name)?;
+                let visible: Vec<&String> = candidates
+                    .iter()
+                    .filter(|id| {
+                        let Some(fm) = func_meta_ref.get(*id) else {
+                            return false;
+                        };
+                        if fm.is_static && fm.rel_file != caller_file {
+                            return false;
+                        }
+                        if let Some(q) = qualifier {
+                            if let Some(ref cls) = fm.class_name {
+                                if cls != q && !fm.qualified_name.starts_with(q) {
+                                    return false;
+                                }
                             }
                         }
-                        let h_stem = Path::new(inc_h)
+                        true
+                    })
+                    .collect();
+
+                if visible.is_empty() {
+                    return None;
+                }
+                if visible.len() == 1 {
+                    return Some(visible[0].clone());
+                }
+
+                // Collect transitive #include headers of caller_file once per file (Level 2)
+                let mut tcache = transitive_cache.borrow_mut();
+                let included_headers = tcache
+                    .entry(caller_file.to_string())
+                    .or_insert_with(|| collect_transitive_headers(caller_file, &file_includes_resolved));
+
+                let mut scored: Vec<(&String, i32)> = visible
+                    .into_iter()
+                    .map(|sid| {
+                        let fm = func_meta_ref.get(sid).unwrap();
+                        let mut score = 0i32;
+
+                        if active_sources.contains(&fm.rel_file) {
+                            score += 50;
+                        }
+                        if !fm.is_weak {
+                            score += 40;
+                        }
+                        let cand_stem = Path::new(&fm.rel_file)
                             .file_stem()
                             .and_then(|s| s.to_str())
                             .unwrap_or("");
-                        if !cand_stem.is_empty() && h_stem == cand_stem {
-                            score += 45;
+                        for inc_h in included_headers.iter() {
+                            if let Some(decls) = header_decls.get(inc_h) {
+                                if decls.contains(callee_name) {
+                                    score += 60;
+                                    break;
+                                }
+                            }
+                            let h_stem = Path::new(inc_h)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("");
+                            if !cand_stem.is_empty() && h_stem == cand_stem {
+                                score += 45;
+                            }
                         }
-                    }
-                    // Level 3: Directory Longest Common Prefix affinity
-                    score += (dir_lcp_depth(caller_file, &fm.rel_file) as i32) * 15;
-                    (sid, score)
-                })
-                .collect();
+                        score += (dir_lcp_depth(caller_file, &fm.rel_file) as i32) * 15;
+                        (sid, score)
+                    })
+                    .collect();
 
-            scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-            scored.first().map(|(id, _)| (*id).clone())
+                scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                scored.first().map(|(id, _)| (*id).clone())
+            })();
+
+            resolve_cache.borrow_mut().insert(cache_key, computed.clone());
+            computed
         };
 
         // 5. Solve callbacks & async flows across MCU / Linux Kernel / C++
@@ -931,19 +948,27 @@ impl SymbolGraph {
             }
         }
 
-        // 4. High fan-out Public APIs (up to 25 top non-static APIs)
-        let mut public_cands: Vec<(String, usize)> = Vec::new();
+        // 4. High fan-out Public APIs (rank by direct out-degree first, then count reachable on top 80)
+        let mut raw_cands: Vec<(String, usize)> = Vec::new();
         for (sid, n) in &self.nodes {
-            if !n.is_external
-                && !n.is_static
-                && self.outgoing.get(sid).map(|v| v.len()).unwrap_or(0) >= 2
-            {
-                let cnt = count_reachable(sid);
-                if cnt >= 3 {
-                    public_cands.push((sid.clone(), cnt));
+            if !n.is_external && !n.is_static {
+                let out_deg = self.outgoing.get(sid).map(|v| v.len()).unwrap_or(0);
+                if out_deg >= 2 {
+                    raw_cands.push((sid.clone(), out_deg));
                 }
             }
         }
+        raw_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut public_cands: Vec<(String, usize)> = raw_cands
+            .into_iter()
+            .take(80)
+            .map(|(sid, _)| {
+                let cnt = count_reachable(&sid);
+                (sid, cnt)
+            })
+            .filter(|(_, cnt)| *cnt >= 3)
+            .collect();
         public_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         for (sid, _) in public_cands.into_iter().take(25) {
@@ -996,14 +1021,34 @@ pub fn edge_to_dto(e: &ResolvedEdge) -> RelationEdgeDto {
     }
 }
 
+fn lexical_join_norm(base: &Path, rel: &str) -> String {
+    let mut stack: Vec<String> = Vec::new();
+    let base_s = normalize_slash(base);
+    let has_leading = base_s.starts_with('/');
+    for seg in base_s.split('/').chain(rel.replace('\\', "/").split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other.to_string()),
+        }
+    }
+    if has_leading {
+        format!("/{}", stack.join("/"))
+    } else {
+        stack.join("/")
+    }
+}
+
 fn resolve_include_graph(
     model: &WorkspaceProjectModel,
     summaries: &HashMap<String, FileSymbolSummary>,
 ) -> HashMap<String, Vec<String>> {
     let mut header_by_base: HashMap<String, Vec<String>> = HashMap::new();
-    let mut abs_to_rel: HashMap<PathBuf, String> = HashMap::new();
+    let mut abs_str_to_rel: HashMap<String, String> = HashMap::with_capacity(summaries.len());
     for (rel, sum) in summaries {
-        abs_to_rel.insert(sum.abs_path.clone(), rel.clone());
+        abs_str_to_rel.insert(normalize_slash(&sum.abs_path), rel.clone());
         if sum.is_header {
             if let Some(base) = Path::new(rel).file_name().and_then(|s| s.to_str()) {
                 header_by_base
@@ -1026,19 +1071,17 @@ fn resolve_include_graph(
         for inc in &sum.includes {
             let mut found: Option<String> = None;
             if let Some(cd) = cur_dir {
-                if let Ok(canon) = std::fs::canonicalize(cd.join(inc)) {
-                    if let Some(r) = abs_to_rel.get(&canon) {
-                        found = Some(r.clone());
-                    }
+                let key = lexical_join_norm(cd, inc);
+                if let Some(r) = abs_str_to_rel.get(&key) {
+                    found = Some(r.clone());
                 }
             }
             if found.is_none() {
                 for idir in &inc_dirs {
-                    if let Ok(canon) = std::fs::canonicalize(idir.join(inc)) {
-                        if let Some(r) = abs_to_rel.get(&canon) {
-                            found = Some(r.clone());
-                            break;
-                        }
+                    let key = lexical_join_norm(idir, inc);
+                    if let Some(r) = abs_str_to_rel.get(&key) {
+                        found = Some(r.clone());
+                        break;
                     }
                 }
             }
