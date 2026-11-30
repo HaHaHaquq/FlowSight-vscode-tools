@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# 本地打 VSIX（与 CI 产出的包保持同一套命名与目录约定）。
+# 本地打 VSIX，用于快速自测：只出当前主机平台的引擎，产物带 TargetPlatform。
 #
 #   bash scripts/build-vsix.sh                 # 按当前主机推导平台（linux-x64 / win32-x64 / darwin-*）
 #   VSIX_TARGET=linux-x64 bash scripts/build-vsix.sh
 #
-# 跨平台出包请用 GitHub Actions（.github/workflows/release.yml），它会在
-# Linux runner 与 Windows runner 上并行编译各自的 flowsightd。
+# 正式发布请用 GitHub Actions（.github/workflows/release.yml）：它在 Linux 与 Windows
+# runner 上并行编译两套 flowsightd，最终产出 **一个通用包** flowsight-<version>.vsix
+# （Windows + Linux 都能装，运行期按 process.platform 选择引擎）。
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

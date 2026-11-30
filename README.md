@@ -69,13 +69,12 @@ FlowSight/
 
 工作流：[`.github/workflows/release.yml`](./.github/workflows/release.yml)
 
-**并行出两套平台专用 VSIX**：`linux-x64` 与 `win32-x64` 各占一台 runner，各自编译本平台的 `flowsightd`，再打进同一个扩展 ID / 同一个版本号的 VSIX（VSIX 带 `TargetPlatform`，安装时由 VS Code 按平台匹配）。
+**并行编译、单个产物**：`linux-x64` 与 `win32-x64` 各占一台 runner 并行编译 `flowsightd`，随后在一个 job 里把两套引擎一起打进 **同一个 VSIX**。该 VSIX 不声明 `TargetPlatform`，Windows 与 Linux 都能安装；运行时由扩展按 `process.platform` / `process.arch` 从 `extension/bin/<platform>-<arch>/` 选择对应引擎（见 `extension/src/daemonClient.ts`）。
 
 | 产物 | 说明 |
 | --- | --- |
-| `flowsight-<version>-linux-x64.vsix` | 内含 `extension/bin/linux-x64/flowsightd` |
-| `flowsight-<version>-win32-x64.vsix` | 内含 `extension/bin/win32-x64/flowsightd.exe` |
-| `*.vsix.sha256` | 对应安装包的 SHA-256 校验值 |
+| `flowsight-<version>.vsix` | 内含 `extension/bin/linux-x64/flowsightd` + `extension/bin/win32-x64/flowsightd.exe` |
+| `flowsight-<version>.vsix.sha256` | 安装包 SHA-256 校验值 |
 
 触发与去向：
 
@@ -84,18 +83,19 @@ FlowSight/
 - **push `main`** → 更新滚动预发布 `latest`（旧版本资产自动清理），随时可取最新构建；
 - **pull_request** → 只编译校验，不上传 Release。
 
-发布到 Marketplace（从 Release 页下载两个包后）：
+打包后 `scripts/verify-vsix.py` 会校验：两套引擎都在包内、没有混入其它平台目录、`vsixmanifest` 未声明 `TargetPlatform`，任一不满足即中断流水线。
+
+发布到 Marketplace（一个包覆盖 Windows + Linux）：
 
 ```bash
-npx vsce publish --packagePath flowsight-0.1.0-linux-x64.vsix --target linux-x64
-npx vsce publish --packagePath flowsight-0.1.0-win32-x64.vsix --target win32-x64
+npx vsce publish --packagePath flowsight-0.1.0.vsix
 ```
 
-本地出包（只出当前主机平台）：
+本地出包（只出当前主机平台的引擎，便于快速自测）：
 
 ```bash
 bash scripts/build-vsix.sh                      # 自动推导平台
 VSIX_TARGET=linux-x64 bash scripts/build-vsix.sh
 ```
 
-> 新增平台（如 `linux-arm64`、`darwin-arm64`）只需在 `release.yml` 的 `matrix.include` 里加一行并补上对应 runner 的编译工具链；`scripts/verify-vsix.py` 已按平台目录名自动校验引擎是否进包。
+> 若要新增平台（如 `linux-arm64`），在 `release.yml` 的 `build-daemon.matrix.include` 加一行、在 `package` 的组装步骤里加一条 `cp`，并在 `scripts/verify-vsix.py` 的 `ENGINES` 里补上目录名即可。

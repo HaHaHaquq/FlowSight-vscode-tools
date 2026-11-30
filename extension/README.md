@@ -11,14 +11,14 @@ Source Insight 风格的**光标跟随实时双向调用关系图**，叠加免�
 
 ## 运行依赖
 
-本扩展内置 Rust 常驻引擎 `flowsightd`（JSON-RPC 2.0 over stdio），按平台随 VSIX 分发：
+本扩展内置 Rust 常驻引擎 `flowsightd`（JSON-RPC 2.0 over stdio）。安装包是**一个通用 VSIX**，同时携带两套引擎，运行时按当前系统自动选择：
 
-| 平台 | VSIX 目标平台 | 内置引擎 |
-| --- | --- | --- |
-| Linux x64 | `linux-x64` | `extension/bin/linux-x64/flowsightd` |
-| Windows x64 | `win32-x64` | `extension/bin/win32-x64/flowsightd.exe` |
+| 系统 | 内置引擎（包内路径） |
+| --- | --- |
+| Windows x64 | `extension/bin/win32-x64/flowsightd.exe` |
+| Linux x64 | `extension/bin/linux-x64/flowsightd` |
 
-请下载与当前系统匹配的 VSIX 安装；不匹配的平台包会被 VS Code 拒绝安装。无需额外安装 Rust 工具链。
+同一个 `.vsix` 在 Windows 与 Linux 上都能直接安装，无需按平台挑选，也无需额外安装 Rust 工具链。
 
 ## 快速开始
 

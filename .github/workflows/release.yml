@@ -1,8 +1,8 @@
 # FlowSight 发布流水线
 #
-# 目标：并行编译 Linux / Windows 两套「平台专用」VSIX（同一个扩展 ID、同一个版本号，
-#       各自内置对应平台的 flowsightd 常驻引擎），并自动挂到 GitHub Release 页面，
-#       下载即装、也可直接 `vsce publish` 上架。
+# 目标：并行编译 Linux / Windows 两套 flowsightd 引擎，最终打成 **一个** 通用 VSIX
+#       （不带 TargetPlatform，Windows 与 Linux 都能装，扩展运行时按 process.platform
+#        从 extension/bin/<platform>-<arch>/ 里挑对应引擎），并自动挂到 Release 页面。
 #
 # 触发策略：
 #   * push tag v*       -> 发布正式 Release（tag 与 extension/package.json 版本不一致时告警）
@@ -10,7 +10,7 @@
 #   * push main         -> 更新滚动预发布 "latest"，随时可拿最新产物
 #   * pull_request      -> 只编译校验，不发布
 #
-# 产物命名：flowsight-<version>-linux-x64.vsix / flowsight-<version>-win32-x64.vsix（含 .sha256）
+# 产物：flowsight-<version>.vsix（内含 bin/linux-x64/flowsightd + bin/win32-x64/flowsightd.exe）+ .sha256
 name: Build & Release FlowSight VSIX
 
 on:
@@ -27,7 +27,7 @@ on:
         default: ""
         type: string
 
-# 同一分支/标签串行执行，避免两个 release 同时覆盖同一批资产；不同平台之间仍然并行。
+# 同一分支/标签串行执行，避免两个 release 同时覆盖同一批资产。
 concurrency:
   group: vsix-${{ github.ref }}
   cancel-in-progress: false
@@ -59,61 +59,83 @@ jobs:
         run: cargo test --workspace
 
   # ---------------------------------------------------------------------------
-  # 核心：矩阵并行，一台 Linux runner + 一台 Windows runner 各自出一条 VSIX。
+  # 并行编译两套引擎：Linux runner 出 flowsightd，Windows runner 出 flowsightd.exe
   # ---------------------------------------------------------------------------
-  package:
-    name: VSIX ${{ matrix.target }}
+  build-daemon:
+    name: flowsightd ${{ matrix.plat }}-${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: linux-x64
-            os: ubuntu-latest
+          - os: ubuntu-latest
             plat: linux
             arch: x64
             bin: flowsightd
-          - target: win32-x64
-            os: windows-latest
+          - os: windows-latest
             plat: win32
             arch: x64
             bin: flowsightd.exe
     steps:
       - uses: actions/checkout@v4
-
-      # ---------- 1. Rust 常驻引擎 flowsightd ----------
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.plat }}-${{ matrix.arch }}
 
-      - name: Build flowsightd (${{ matrix.target }})
-        shell: bash
-        run: cargo build --release -p flowsightd
-
-      # 二进制落到扩展运行期约定的目录：extension/bin/<process.platform>-<process.arch>/
-      # （见 extension/src/daemonClient.ts 的 resolveBinaryPath）
-      - name: Stage daemon into extension/bin/${{ matrix.plat }}-${{ matrix.arch }}
+      - name: Build flowsightd (${{ matrix.plat }}-${{ matrix.arch }})
         shell: bash
         run: |
           set -euo pipefail
-          SRC="target/release/${{ matrix.bin }}"
-          DEST_DIR="extension/bin/${{ matrix.plat }}-${{ matrix.arch }}"
-          DEST="$DEST_DIR/${{ matrix.bin }}"
-          test -f "$SRC" || { echo "::error::missing daemon binary $SRC"; exit 1; }
-          mkdir -p "$DEST_DIR"
-          cp -f "$SRC" "$DEST"
-          chmod +x "$DEST" || true
-          ls -l "$DEST_DIR"
-          # 校验：bin 下只允许存在本平台目录，保证这条 VSIX 里没有别的平台的引擎
-          EXTRA="$(ls extension/bin | grep -v -x "${{ matrix.plat }}-${{ matrix.arch }}" || true)"
+          cargo build --release -p flowsightd
+          test -f "target/release/${{ matrix.bin }}" || {
+            echo "::error::missing daemon binary target/release/${{ matrix.bin }}"; exit 1; }
+          ls -l "target/release/${{ matrix.bin }}"
+
+      - name: Upload daemon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowsightd-${{ matrix.plat }}-${{ matrix.arch }}
+          path: target/release/${{ matrix.bin }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 组装通用 VSIX：两套引擎一起进 extension/bin/<platform>-<arch>/
+  # ---------------------------------------------------------------------------
+  package:
+    name: Package universal VSIX
+    needs: [build-daemon]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download both platform daemons
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: flowsightd-*
+
+      - name: Assemble extension/bin layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 运行期约定：extension/bin/<process.platform>-<process.arch>/flowsightd[.exe]
+          # 见 extension/src/daemonClient.ts 的 resolveBinaryPath
+          mkdir -p extension/bin/linux-x64 extension/bin/win32-x64
+          cp -f artifacts/flowsightd-linux-x64/flowsightd      extension/bin/linux-x64/flowsightd
+          cp -f artifacts/flowsightd-win32-x64/flowsightd.exe  extension/bin/win32-x64/flowsightd.exe
+          chmod +x extension/bin/linux-x64/flowsightd
+          find extension/bin -type f -exec ls -l {} \;
+          # 只允许这两个平台目录，防止别的架构目录混进来
+          EXTRA="$(ls extension/bin | grep -v -E '^(linux-x64|win32-x64)$' || true)"
           if [ -n "$EXTRA" ]; then
             echo "::error::unexpected platform dirs in extension/bin: $EXTRA"
             exit 1
           fi
 
-      # ---------- 2. Webview（React/Vite -> extension/media） ----------
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -131,7 +153,6 @@ jobs:
           test -f extension/media/assets/index.js || {
             echo "::error::webview bundle missing at extension/media/assets/index.js"; exit 1; }
 
-      # ---------- 3. 扩展宿主 TypeScript ----------
       - name: Compile extension host -> extension/out
         shell: bash
         run: |
@@ -141,35 +162,32 @@ jobs:
           test -f extension/out/extension.js || {
             echo "::error::extension host bundle missing at extension/out/extension.js"; exit 1; }
 
-      # ---------- 4. 打包平台专用 VSIX ----------
       - name: Resolve version
         shell: bash
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./extension/package.json').version")"
           echo "VSIX_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "VSIX_FILE=flowsight-${VERSION}-${{ matrix.target }}.vsix" >> "$GITHUB_ENV"
+          echo "VSIX_FILE=flowsight-${VERSION}.vsix" >> "$GITHUB_ENV"
           echo "FlowSight version: $VERSION"
 
-      - name: Package VSIX (${{ matrix.target }})
+      - name: Package universal VSIX (Linux + Windows in one file)
         shell: bash
         run: |
           set -euo pipefail
-          # --target 让 VSIX 带上 TargetPlatform，Marketplace 才能按平台分发；
-          # --no-dependencies 因为扩展运行期不依赖 node_modules（webview 已由 Vite 打包）。
+          # 不带 --target：VSIX 不声明 TargetPlatform，Windows / Linux 都能安装，
+          # 运行时由扩展按 process.platform 选择对应引擎。
+          # --no-dependencies：扩展运行期不依赖 node_modules（webview 已由 Vite 打包）。
           (cd extension && npx vsce package \
-              --target ${{ matrix.target }} \
               --no-dependencies \
               --out "../$VSIX_FILE")
           ls -l "$VSIX_FILE"
 
-      - name: Verify VSIX contents (${{ matrix.target }})
+      - name: Verify VSIX contents (universal)
         shell: bash
         run: |
           set -euo pipefail
-          PY="$(command -v python || command -v python3 || true)"
-          [ -n "$PY" ] || { echo "::error::python not available to inspect the VSIX"; exit 1; }
-          "$PY" scripts/verify-vsix.py "$VSIX_FILE" "${{ matrix.plat }}-${{ matrix.arch }}"
+          python scripts/verify-vsix.py "$VSIX_FILE" universal
 
       - name: Generate SHA-256 checksum
         shell: bash
@@ -189,7 +207,7 @@ jobs:
       - name: Upload VSIX artifact
         uses: actions/upload-artifact@v4
         with:
-          name: flowsight-vsix-${{ matrix.target }}
+          name: flowsight-vsix
           path: |
             *.vsix
             *.sha256
@@ -200,7 +218,9 @@ jobs:
         shell: bash
         run: |
           {
-            echo "### FlowSight ${{ matrix.target }}"
+            echo "### FlowSight universal VSIX"
+            echo ""
+            echo "内置引擎：\`bin/linux-x64/flowsightd\` + \`bin/win32-x64/flowsightd.exe\`"
             echo ""
             echo "| 文件 | 大小 |"
             echo "| --- | --- |"
@@ -211,7 +231,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # 发布：把两个平台的 VSIX 一起挂到 Release 页面
+  # 发布：把通用 VSIX 挂到 Release 页面
   # ---------------------------------------------------------------------------
   release:
     name: Publish VSIX to GitHub Release
@@ -227,11 +247,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download both platform VSIX
+      - name: Download VSIX
         uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: flowsight-vsix-*
+          pattern: flowsight-vsix
           merge-multiple: true
 
       - name: Inspect assets
@@ -240,8 +260,8 @@ jobs:
           set -euo pipefail
           ls -l dist
           COUNT="$(ls dist/*.vsix 2>/dev/null | wc -l | tr -d ' ')"
-          if [ "$COUNT" -ne 2 ]; then
-            echo "::error::expected 2 VSIX (linux-x64 + win32-x64), got $COUNT"
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::error::expected exactly 1 universal VSIX, got $COUNT"
             exit 1
           fi
 
@@ -325,9 +345,8 @@ jobs:
               echo "| \`$(basename "$f")\` | $(wc -c < "$f" | tr -d ' ') bytes |"
             done
             echo ""
-            echo "上架 Marketplace："
+            echo "上架 Marketplace（一个包覆盖 Windows + Linux）："
             echo '```bash'
-            echo "vsce publish --packagePath dist/flowsight-${{ steps.meta.outputs.version }}-linux-x64.vsix --target linux-x64"
-            echo "vsce publish --packagePath dist/flowsight-${{ steps.meta.outputs.version }}-win32-x64.vsix --target win32-x64"
+            echo "npx vsce publish --packagePath dist/flowsight-${{ steps.meta.outputs.version }}.vsix"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

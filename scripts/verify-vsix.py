@@ -2,16 +2,23 @@
 """校验打包出来的 FlowSight VSIX 内容。
 
 用法：
-    python scripts/verify-vsix.py <vsix 路径> <平台目录名，如 linux-x64 / win32-x64>
+    python scripts/verify-vsix.py <vsix> universal        # 一个包同时装 Linux + Windows 引擎
+    python scripts/verify-vsix.py <vsix> linux-x64        # 只装单个平台引擎的包
 
-断言：
+universal 模式断言：
   * 扩展宿主 out/extension.js、webview media/assets/index.js、package.json 存在；
-  * 本平台引擎 extension/bin/<plat>/flowsightd[.exe] 存在；
-  * 不包含其它平台的 extension/bin/<other>/... 引擎（避免跨平台包装错）。
+  * extension/bin/linux-x64/flowsightd 与 extension/bin/win32-x64/flowsightd.exe 同时存在；
+  * 没有其它平台的 bin 目录（避免把 darwin/arm64 之类的空目录带进来）；
+  * vsixmanifest 不带 TargetPlatform（否则只能在单一平台安装）。
+
+单平台模式断言：
+  * 本平台引擎存在，且不含其它平台的 bin 目录；
+  * vsixmanifest 的 TargetPlatform 与指定平台一致。
 """
 
 from __future__ import annotations
 
+import re
 import sys
 import zipfile
 
@@ -21,38 +28,80 @@ BASE_REQUIRED = (
     "extension/media/assets/index.js",
 )
 
+# 平台目录名 -> 包内引擎路径（与 extension/src/daemonClient.ts 的 resolveBinaryPath 对应）
+ENGINES = {
+    "linux-x64": "extension/bin/linux-x64/flowsightd",
+    "win32-x64": "extension/bin/win32-x64/flowsightd.exe",
+}
+
+
+def read_target_platform(zf: zipfile.ZipFile) -> str | None:
+    """返回 vsixmanifest 的 TargetPlatform；缺失返回空串，读不到 manifest 返回 None。"""
+    try:
+        text = zf.read("extension.vsixmanifest").decode("utf-8", "replace")
+    except KeyError:
+        return None
+    match = re.search(r'TargetPlatform="([^"]*)"', text)
+    return match.group(1) if match else ""
+
 
 def main(argv: list[str]) -> int:
     if len(argv) != 3:
-        print("usage: verify-vsix.py <vsix> <plat-arch>", file=sys.stderr)
+        print("usage: verify-vsix.py <vsix> <universal|linux-x64|win32-x64>", file=sys.stderr)
         return 2
 
-    vsix, plat = argv[1], argv[2]
-    exe = "flowsightd.exe" if plat.startswith("win32") else "flowsightd"
+    vsix, mode = argv[1], argv[2]
+
+    if mode == "universal":
+        required = BASE_REQUIRED + tuple(ENGINES.values())
+        allowed = {plat for plat in ENGINES}
+    elif mode in ENGINES:
+        required = BASE_REQUIRED + (ENGINES[mode],)
+        allowed = {mode}
+    else:
+        print(f"unknown mode {mode!r}, expected universal or one of {sorted(ENGINES)}", file=sys.stderr)
+        return 2
 
     try:
         with zipfile.ZipFile(vsix) as zf:
             names = set(zf.namelist())
+            target_platform = read_target_platform(zf)
     except (OSError, zipfile.BadZipFile) as exc:
         print(f"cannot read {vsix}: {exc}", file=sys.stderr)
         return 1
 
-    required = BASE_REQUIRED + (f"extension/bin/{plat}/{exe}",)
     missing = [item for item in required if item not in names]
     foreign = sorted(
         name
         for name in names
-        if name.startswith("extension/bin/") and not name.startswith(f"extension/bin/{plat}/")
+        if name.startswith("extension/bin/") and name.split("/")[2] not in allowed
     )
 
     print(f"VSIX: {vsix}")
+    print(f"mode: {mode}")
     print(f"entries: {len(names)}")
     for item in required:
         print(f"  {'ok  ' if item in names else 'MISS'}  {item}")
 
+    problems: list[str] = []
+    if missing:
+        problems.append(f"missing required entries: {missing}")
     if foreign:
-        print(f"foreign platform binaries: {foreign}", file=sys.stderr)
-    if missing or foreign:
+        problems.append(f"unexpected platform binaries: {foreign}")
+
+    if target_platform is None:
+        problems.append("extension.vsixmanifest not found in the package")
+    elif mode == "universal":
+        if target_platform:
+            problems.append(f"universal package must not declare TargetPlatform, got {target_platform!r}")
+    elif target_platform != mode:
+        problems.append(f"TargetPlatform is {target_platform!r}, expected {mode!r}")
+
+    print(f"TargetPlatform: {target_platform!r}")
+
+    for problem in problems:
+        print(f"::error::{problem}" if not sys.stdout.isatty() else problem, file=sys.stderr)
+    if problems:
         return 1
 
     print("verify OK")
