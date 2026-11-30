@@ -2,9 +2,14 @@
   "name": "flowsight",
   "displayName": "FlowSight — C/C++ Live Call & Callback Lens",
   "description": "Source Insight-style cursor-driven call graph, zero-build MCU/Linux/C++ implicit callback stitching, worst-case stack (WCS) analysis, and porting boundary extractor.",
-  "version": "0.1.0",
-  "publisher": "zenghuiJIA",
+  "version": "0.1.1",
+  "publisher": "FlowSight",
   "license": "MIT",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#0f0b23",
+    "theme": "dark"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/ZenghuiJIA/FlowSight-vscode-tools.git"

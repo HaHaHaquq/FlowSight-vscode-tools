@@ -88,8 +88,10 @@ FlowSight/
 发布到 Marketplace（一个包覆盖 Windows + Linux）：
 
 ```bash
-npx vsce publish --packagePath flowsight-0.1.0.vsix
+npx vsce publish --packagePath flowsight-0.1.1.vsix
 ```
+
+> 发布者 ID 为 **`FlowSight`**（`extension/package.json` 的 `publisher`）。首次发布前需在 Marketplace 创建同名 publisher，并 `vsce login FlowSight`；扩展唯一标识因此为 `FlowSight.flowsight`，与旧 `zenghuiJIA.flowsight` 视为两个扩展。
 
 本地出包（只出当前主机平台的引擎，便于快速自测）：
 

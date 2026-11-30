@@ -1,5 +1,7 @@
 # FlowSight — C/C++ 实时调用关系与栈深透视
 
+![FlowSight](banner.jpg)
+
 Source Insight 风格的**光标跟随实时双向调用关系图**，叠加免编译的**隐式回调追踪**、**最坏栈深 (WCS) 体检**与**移植边界提取**，专为嵌入式 MCU / RTOS、Linux 内核与驱动、以及通用 C/C++ 代码库阅读而设计。
 
 ## 核心能力
