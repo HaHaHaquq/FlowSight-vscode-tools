@@ -1,0 +1,28 @@
+# 持续集成：只做编译、打包与测试验证，**不建 Release、不发布到 Marketplace**。
+#
+# 触发：
+#   * push 到任意分支（tag 推送不会触发本文件，避免与 release.yml 重复构建）
+#   * pull_request
+#   * workflow_dispatch 手动验证
+#
+# 产物：Actions 里的 flowsight-vsix artifact（30 天），供排查用。
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+# 同一 ref 上新的 push 直接取消旧运行，省 runner 分钟
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & verify VSIX
+    uses: ./.github/workflows/build.yml

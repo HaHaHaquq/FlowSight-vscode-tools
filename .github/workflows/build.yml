@@ -1,0 +1,252 @@
+# 可复用构建工作流：被 ci.yml（push/PR 验证）与 release.yml（tag 发布）共同调用，
+# 保证「验证用的包」和「发出去的包」是同一条构建链路、同一份字节。
+#
+# 不做任何发布动作：只编译、校验、上传 Actions artifact。
+name: Build (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "要构建的 git ref（tag / 分支 / sha）；留空则使用触发本次运行的 ref"
+        required: false
+        type: string
+        default: ""
+    outputs:
+      version:
+        description: "extension/package.json 里的版本号"
+        value: ${{ jobs.package.outputs.version }}
+      vsix_name:
+        description: "产出的 VSIX 文件名"
+        value: ${{ jobs.package.outputs.vsix_name }}
+      extension_id:
+        description: "Marketplace 扩展标识 publisher.name"
+        value: ${{ jobs.package.outputs.extension_id }}
+      prerelease:
+        description: "版本号带 - 后缀（beta/rc）时为 true"
+        value: ${{ jobs.package.outputs.prerelease }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_VERSION: "22"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 单元测试：阻塞门（ci 与 release 都跑，测试不过就不出包）
+  # ---------------------------------------------------------------------------
+  test:
+    name: Rust workspace tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+      - name: cargo test --workspace
+        run: cargo test --workspace
+
+  # ---------------------------------------------------------------------------
+  # 并行编译两套引擎：Linux runner 出 flowsightd，Windows runner 出 flowsightd.exe
+  # ---------------------------------------------------------------------------
+  build-daemon:
+    name: flowsightd ${{ matrix.plat }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            plat: linux
+            arch: x64
+            bin: flowsightd
+          - os: windows-latest
+            plat: win32
+            arch: x64
+            bin: flowsightd.exe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.plat }}-${{ matrix.arch }}
+
+      - name: Build flowsightd (${{ matrix.plat }}-${{ matrix.arch }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p flowsightd
+          test -f "target/release/${{ matrix.bin }}" || {
+            echo "::error::missing daemon binary target/release/${{ matrix.bin }}"; exit 1; }
+          ls -l "target/release/${{ matrix.bin }}"
+
+      - name: Upload daemon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowsightd-${{ matrix.plat }}-${{ matrix.arch }}
+          path: target/release/${{ matrix.bin }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 组装通用 VSIX：两套引擎一起进 extension/bin/<platform>-<arch>/
+  # ---------------------------------------------------------------------------
+  package:
+    name: Package universal VSIX
+    needs: [test, build-daemon]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      vsix_name: ${{ steps.meta.outputs.vsix_name }}
+      extension_id: ${{ steps.meta.outputs.extension_id }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Download both platform daemons
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: flowsightd-*
+
+      - name: Assemble extension/bin layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 运行期约定：extension/bin/<process.platform>-<process.arch>/flowsightd[.exe]
+          # 见 extension/src/daemonClient.ts 的 resolveBinaryPath
+          mkdir -p extension/bin/linux-x64 extension/bin/win32-x64
+          cp -f artifacts/flowsightd-linux-x64/flowsightd      extension/bin/linux-x64/flowsightd
+          cp -f artifacts/flowsightd-win32-x64/flowsightd.exe  extension/bin/win32-x64/flowsightd.exe
+          chmod +x extension/bin/linux-x64/flowsightd
+          find extension/bin -type f -exec ls -l {} \;
+          EXTRA="$(ls extension/bin | grep -v -E '^(linux-x64|win32-x64)$' || true)"
+          if [ -n "$EXTRA" ]; then
+            echo "::error::unexpected platform dirs in extension/bin: $EXTRA"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            extension/package-lock.json
+            webview-ui/package-lock.json
+
+      - name: Build webview UI -> extension/media
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix webview-ui ci
+          npm --prefix webview-ui run build
+          test -f extension/media/assets/index.js || {
+            echo "::error::webview bundle missing at extension/media/assets/index.js"; exit 1; }
+
+      - name: Compile extension host -> extension/out
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix extension ci
+          npm --prefix extension run compile
+          test -f extension/out/extension.js || {
+            echo "::error::extension host bundle missing at extension/out/extension.js"; exit 1; }
+
+      - name: Resolve version metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./extension/package.json').version")"
+          PUBLISHER="$(node -p "require('./extension/package.json').publisher")"
+          NAME="$(node -p "require('./extension/package.json').name")"
+          PRERELEASE=false
+          case "$VERSION" in
+            *-*) PRERELEASE=true ;;
+          esac
+          {
+            echo "version=$VERSION"
+            echo "vsix_name=flowsight-${VERSION}.vsix"
+            echo "extension_id=${PUBLISHER}.${NAME}"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION extension_id=${PUBLISHER}.${NAME} prerelease=$PRERELEASE"
+
+      - name: Package universal VSIX (Linux + Windows in one file)
+        shell: bash
+        env:
+          VSIX_FILE: ${{ steps.meta.outputs.vsix_name }}
+        run: |
+          set -euo pipefail
+          # 不带 --target：VSIX 不声明 TargetPlatform，Windows / Linux 都能安装，
+          # 运行时由扩展按 process.platform 选择对应引擎。
+          # --no-dependencies：扩展运行期不依赖 node_modules（webview 已由 Vite 打包）。
+          (cd extension && npx vsce package \
+              --no-dependencies \
+              --out "../$VSIX_FILE")
+          ls -l "$VSIX_FILE"
+
+      - name: Verify VSIX contents (universal)
+        shell: bash
+        env:
+          VSIX_FILE: ${{ steps.meta.outputs.vsix_name }}
+        run: |
+          set -euo pipefail
+          python scripts/verify-vsix.py "$VSIX_FILE" universal
+
+      - name: Generate SHA-256 checksum
+        shell: bash
+        env:
+          VSIX_FILE: ${{ steps.meta.outputs.vsix_name }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const file = process.argv[1];
+            const hash = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+            const line = `${hash}  ${path.basename(file)}\n`;
+            fs.writeFileSync(`${file}.sha256`, line);
+            process.stdout.write(line);
+          ' "$VSIX_FILE"
+
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowsight-vsix
+          path: |
+            *.vsix
+            *.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Job summary
+        shell: bash
+        run: |
+          {
+            echo "### FlowSight universal VSIX"
+            echo ""
+            echo "- 版本：\`${{ steps.meta.outputs.version }}\`"
+            echo "- 扩展 ID：\`${{ steps.meta.outputs.extension_id }}\`"
+            echo "- 预发布：\`${{ steps.meta.outputs.prerelease }}\`"
+            echo ""
+            echo "| 文件 | 大小 |"
+            echo "| --- | --- |"
+            for f in *.vsix *.vsix.sha256; do
+              [ -f "$f" ] || continue
+              echo "| \`$f\` | $(wc -c < "$f" | tr -d ' ') bytes |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

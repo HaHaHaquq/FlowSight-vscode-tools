@@ -1,258 +1,119 @@
-# FlowSight 发布流水线
+# 发布流水线：**只有 tag 推送才会走到这里**。
 #
-# 目标：并行编译 Linux / Windows 两套 flowsightd 引擎，最终打成 **一个** 通用 VSIX
-#       （不带 TargetPlatform，Windows 与 Linux 都能装，扩展运行时按 process.platform
-#        从 extension/bin/<platform>-<arch>/ 里挑对应引擎），并自动挂到 Release 页面。
+#   1. 复用 build.yml 编译 + 测试 + 打包通用 VSIX（Linux + Windows 一个包）
+#   2. 硬校验 tag 与 extension/package.json 版本一致
+#   3. 上传 VSIX + sha256 到 GitHub Release
+#   4. vsce publish 上架 VS Code Marketplace
 #
-# 触发策略：
-#   * push tag v*       -> 发布正式 Release（tag 与 extension/package.json 版本不一致时告警）
-#   * workflow_dispatch -> 手动发布（默认 tag = v<extension/package.json 版本>）
-#   * push main         -> 更新滚动预发布 "latest"，随时可拿最新产物
-#   * pull_request      -> 只编译校验，不发布
+# 触发：
+#   * push tag v*        正式发布（v0.2.0-beta.1 这类带后缀的自动标为预发布）
+#   * workflow_dispatch  重跑：填一个已存在的 tag（例如上次 Marketplace 因 PAT 未配而失败），
+#                        勾选 skip_marketplace 则只发 Release、不上架
 #
-# 产物：flowsight-<version>.vsix（内含 bin/linux-x64/flowsightd + bin/win32-x64/flowsightd.exe）+ .sha256
-name: Build & Release FlowSight VSIX
+# 需要的仓库 secret：VSCE_PAT
+#   Azure DevOps PAT，Scope 勾选 Marketplace → Manage（All accessible organizations），
+#   且该账号对 Marketplace publisher「FlowSight」有权限。
+name: Release
 
 on:
   push:
-    branches: ["main"]
     tags: ["v*"]
-  pull_request:
-    branches: ["main"]
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: "要发布到的 Release tag（留空 = v<extension/package.json 的版本>）"
+      tag:
+        description: "已存在的 tag（如 v0.1.1）；留空则使用当前选中的 ref"
         required: false
         default: ""
         type: string
+      skip_marketplace:
+        description: "只发 GitHub Release，不上架 Marketplace"
+        required: false
+        default: false
+        type: boolean
 
-# 同一分支/标签串行执行，避免两个 release 同时覆盖同一批资产。
+# 同一个 tag 的发布串行执行，避免两个 run 同时写 Release / Marketplace
 concurrency:
-  group: vsix-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
   contents: write
   actions: read
 
-env:
-  CARGO_TERM_COLOR: always
-  NODE_VERSION: "22"
-
 jobs:
   # ---------------------------------------------------------------------------
-  # 单元测试：与打包并行跑，仅作信息参考，不阻塞产物发布（避免测试抖动导致发不出包）。
+  # 先把「要发布的 tag」定下来并做格式校验，后续 job 统一引用
   # ---------------------------------------------------------------------------
-  rust-test:
-    name: Rust workspace tests
+  gate:
+    name: Resolve release tag
     runs-on: ubuntu-latest
-    continue-on-error: true
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: test
-      - name: cargo test --workspace
-        run: cargo test --workspace
-
-  # ---------------------------------------------------------------------------
-  # 并行编译两套引擎：Linux runner 出 flowsightd，Windows runner 出 flowsightd.exe
-  # ---------------------------------------------------------------------------
-  build-daemon:
-    name: flowsightd ${{ matrix.plat }}-${{ matrix.arch }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            plat: linux
-            arch: x64
-            bin: flowsightd
-          - os: windows-latest
-            plat: win32
-            arch: x64
-            bin: flowsightd.exe
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.plat }}-${{ matrix.arch }}
-
-      - name: Build flowsightd (${{ matrix.plat }}-${{ matrix.arch }})
+      - name: Resolve & validate tag
+        id: resolve
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          cargo build --release -p flowsightd
-          test -f "target/release/${{ matrix.bin }}" || {
-            echo "::error::missing daemon binary target/release/${{ matrix.bin }}"; exit 1; }
-          ls -l "target/release/${{ matrix.bin }}"
-
-      - name: Upload daemon artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: flowsightd-${{ matrix.plat }}-${{ matrix.arch }}
-          path: target/release/${{ matrix.bin }}
-          if-no-files-found: error
-          retention-days: 7
-
-  # ---------------------------------------------------------------------------
-  # 组装通用 VSIX：两套引擎一起进 extension/bin/<platform>-<arch>/
-  # ---------------------------------------------------------------------------
-  package:
-    name: Package universal VSIX
-    needs: [build-daemon]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download both platform daemons
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          pattern: flowsightd-*
-
-      - name: Assemble extension/bin layout
-        shell: bash
-        run: |
-          set -euo pipefail
-          # 运行期约定：extension/bin/<process.platform>-<process.arch>/flowsightd[.exe]
-          # 见 extension/src/daemonClient.ts 的 resolveBinaryPath
-          mkdir -p extension/bin/linux-x64 extension/bin/win32-x64
-          cp -f artifacts/flowsightd-linux-x64/flowsightd      extension/bin/linux-x64/flowsightd
-          cp -f artifacts/flowsightd-win32-x64/flowsightd.exe  extension/bin/win32-x64/flowsightd.exe
-          chmod +x extension/bin/linux-x64/flowsightd
-          find extension/bin -type f -exec ls -l {} \;
-          # 只允许这两个平台目录，防止别的架构目录混进来
-          EXTRA="$(ls extension/bin | grep -v -E '^(linux-x64|win32-x64)$' || true)"
-          if [ -n "$EXTRA" ]; then
-            echo "::error::unexpected platform dirs in extension/bin: $EXTRA"
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::非法 tag '$TAG'：期望 vX.Y.Z 或 vX.Y.Z-beta.N"
+            echo "::error::手动触发时请在 tag 输入框填写已存在的 tag，例如 v0.1.1"
             exit 1
           fi
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: |
-            extension/package-lock.json
-            webview-ui/package-lock.json
-
-      - name: Build webview UI -> extension/media
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm --prefix webview-ui ci
-          npm --prefix webview-ui run build
-          test -f extension/media/assets/index.js || {
-            echo "::error::webview bundle missing at extension/media/assets/index.js"; exit 1; }
-
-      - name: Compile extension host -> extension/out
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm --prefix extension ci
-          npm --prefix extension run compile
-          test -f extension/out/extension.js || {
-            echo "::error::extension host bundle missing at extension/out/extension.js"; exit 1; }
-
-      - name: Resolve version
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="$(node -p "require('./extension/package.json').version")"
-          echo "VSIX_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "VSIX_FILE=flowsight-${VERSION}.vsix" >> "$GITHUB_ENV"
-          echo "FlowSight version: $VERSION"
-
-      - name: Package universal VSIX (Linux + Windows in one file)
-        shell: bash
-        run: |
-          set -euo pipefail
-          # 不带 --target：VSIX 不声明 TargetPlatform，Windows / Linux 都能安装，
-          # 运行时由扩展按 process.platform 选择对应引擎。
-          # --no-dependencies：扩展运行期不依赖 node_modules（webview 已由 Vite 打包）。
-          (cd extension && npx vsce package \
-              --no-dependencies \
-              --out "../$VSIX_FILE")
-          ls -l "$VSIX_FILE"
-
-      - name: Verify VSIX contents (universal)
-        shell: bash
-        run: |
-          set -euo pipefail
-          python scripts/verify-vsix.py "$VSIX_FILE" universal
-
-      - name: Generate SHA-256 checksum
-        shell: bash
-        run: |
-          set -euo pipefail
-          node -e '
-            const crypto = require("node:crypto");
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const file = process.argv[1];
-            const hash = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-            const line = `${hash}  ${path.basename(file)}\n`;
-            fs.writeFileSync(`${file}.sha256`, line);
-            process.stdout.write(line);
-          ' "$VSIX_FILE"
-
-      - name: Upload VSIX artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: flowsight-vsix
-          path: |
-            *.vsix
-            *.sha256
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Job summary
-        shell: bash
-        run: |
-          {
-            echo "### FlowSight universal VSIX"
-            echo ""
-            echo "内置引擎：\`bin/linux-x64/flowsightd\` + \`bin/win32-x64/flowsightd.exe\`"
-            echo ""
-            echo "| 文件 | 大小 |"
-            echo "| --- | --- |"
-            for f in *.vsix *.vsix.sha256; do
-              [ -f "$f" ] || continue
-              echo "| \`$f\` | $(wc -c < "$f" | tr -d ' ') bytes |"
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release tag: $TAG"
 
   # ---------------------------------------------------------------------------
-  # 发布：把通用 VSIX 挂到 Release 页面
+  # 编译 + 测试 + 打包（与 CI 完全同一条链路）
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build
+    needs: [gate]
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.gate.outputs.tag }}
+
+  # ---------------------------------------------------------------------------
+  # 版本一致性硬校验：tag 必须等于 v<extension/package.json version>
+  # ---------------------------------------------------------------------------
+  verify-version:
+    name: Verify tag matches package.json
+    needs: [gate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check version
+        shell: bash
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::tag $TAG 与 extension/package.json 的版本 $VERSION 不一致"
+            echo "::error::请先把 extension/package.json 的 version 改成 ${TAG#v} 并提交，再重新打 tag"
+            exit 1
+          fi
+          echo "版本一致：$TAG (v$VERSION)"
+
+  # ---------------------------------------------------------------------------
+  # 1) 上传到 GitHub Release
   # ---------------------------------------------------------------------------
   release:
-    name: Publish VSIX to GitHub Release
-    needs: [package]
-    if: >-
-      github.event_name != 'pull_request' && (
-        startsWith(github.ref, 'refs/tags/v') ||
-        github.event_name == 'workflow_dispatch' ||
-        github.ref == 'refs/heads/main'
-      )
+    name: Publish GitHub Release
+    needs: [gate, build, verify-version]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
       - name: Download VSIX
         uses: actions/download-artifact@v4
         with:
+          name: flowsight-vsix
           path: dist
-          pattern: flowsight-vsix
-          merge-multiple: true
 
       - name: Inspect assets
         shell: bash
@@ -265,63 +126,12 @@ jobs:
             exit 1
           fi
 
-      - name: Compute release metadata
-        id: meta
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          VERSION="$(node -p "require('./extension/package.json').version")"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            PRERELEASE=false
-            NAME="FlowSight ${GITHUB_REF_NAME}"
-          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${INPUT_TAG:-v${VERSION}}"
-            PRERELEASE=false
-            NAME="FlowSight ${TAG}"
-          else
-            # main 分支：滚动预发布，始终指向最新一次 main 构建的产物
-            TAG="latest"
-            PRERELEASE=true
-            NAME="FlowSight latest build (v${VERSION})"
-          fi
-          if [[ "$TAG" == v* && "$TAG" != "v${VERSION}" ]]; then
-            echo "::warning::release tag $TAG 与 extension/package.json 版本 v${VERSION} 不一致，请确认是否需要先 bump 版本号"
-          fi
-          {
-            echo "tag=$TAG"
-            echo "prerelease=$PRERELEASE"
-            echo "name=$NAME"
-            echo "version=$VERSION"
-          } >> "$GITHUB_OUTPUT"
-          echo "release tag=$TAG prerelease=$PRERELEASE version=$VERSION"
-
-      # 滚动预发布（latest）会不断更新，旧版本号的资产要清掉，避免堆积过期安装包
-      - name: Prune stale assets from rolling release
-        if: steps.meta.outputs.tag == 'latest'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh release view latest --json assets --jq '.assets[].name' > assets.txt 2>/dev/null || true
-          while read -r name; do
-            [ -n "$name" ] || continue
-            if [ ! -f "dist/$name" ]; then
-              echo "removing stale asset: $name"
-              gh release delete-asset latest "$name" --yes
-            fi
-          done < assets.txt
-
       - name: Create / update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: ${{ steps.meta.outputs.name }}
-          target_commitish: ${{ github.sha }}
-          prerelease: ${{ steps.meta.outputs.prerelease }}
+          tag_name: ${{ needs.gate.outputs.tag }}
+          name: FlowSight ${{ needs.gate.outputs.tag }}
+          prerelease: ${{ needs.build.outputs.prerelease }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           overwrite_files: true
@@ -331,12 +141,16 @@ jobs:
 
       - name: Release summary
         shell: bash
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
         run: |
           {
-            echo "### Release \`${{ steps.meta.outputs.tag }}\`"
+            echo "### GitHub Release \`$TAG\`"
             echo ""
-            echo "- 版本：\`${{ steps.meta.outputs.version }}\`"
-            echo "- 预发布：\`${{ steps.meta.outputs.prerelease }}\`"
+            echo "- 版本：\`$VERSION\`"
+            echo "- 预发布：\`$PRERELEASE\`"
             echo ""
             echo "| 资产 | 大小 |"
             echo "| --- | --- |"
@@ -344,9 +158,91 @@ jobs:
               [ -f "$f" ] || continue
               echo "| \`$(basename "$f")\` | $(wc -c < "$f" | tr -d ' ') bytes |"
             done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # 2) 上架 VS Code Marketplace（Release 成功后才执行）
+  # ---------------------------------------------------------------------------
+  marketplace:
+    name: Publish to VS Code Marketplace
+    needs: [gate, build, release]
+    if: ${{ inputs.skip_marketplace != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Download VSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: flowsight-vsix
+          path: dist
+
+      - name: Install vsce (pinned by package-lock)
+        shell: bash
+        run: npm --prefix extension ci --ignore-scripts
+
+      - name: Publish to Marketplace
+        shell: bash
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          VSIX_FILE: dist/${{ needs.build.outputs.vsix_name }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VSCE_PAT:-}" ]; then
+            echo "::error::缺少 VSCE_PAT secret，无法上架 Marketplace"
+            echo "::error::仓库 Settings → Secrets and variables → Actions → New repository secret"
+            echo "::error::VSCE_PAT = Azure DevOps PAT（Scope: Marketplace → Manage，All accessible organizations）"
+            exit 1
+          fi
+          FLAGS=(--skip-duplicate)
+          if [ "$PRERELEASE" = "true" ]; then
+            FLAGS+=(--pre-release)
+          fi
+          (cd extension && npx vsce publish \
+              --packagePath "../$VSIX_FILE" \
+              --pat "$VSCE_PAT" \
+              "${FLAGS[@]}")
+
+      - name: Smoke check on Marketplace
+        shell: bash
+        env:
+          EXT_ID: ${{ needs.build.outputs.extension_id }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Marketplace 有 CDN 延迟，最多轮询 5 次（约 1 分钟）；失败只告警，不回滚已完成的发布
+          for i in $(seq 1 5); do
+            OUT="$( (cd extension && npx vsce show "$EXT_ID" --json) 2>/dev/null || true )"
+            if [ -n "$OUT" ] && printf '%s' "$OUT" | grep -q "\"$VERSION\""; then
+              echo "Marketplace 已显示 $EXT_ID@$VERSION"
+              exit 0
+            fi
+            echo "第 $i 次未回显 $VERSION，15s 后重试..."
+            sleep 15
+          done
+          echo "::warning::Marketplace 尚未回显 $EXT_ID@$VERSION（CDN 延迟，请稍后在网页确认）"
+
+      - name: Marketplace summary
+        shell: bash
+        env:
+          EXT_ID: ${{ needs.build.outputs.extension_id }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          {
+            echo "### VS Code Marketplace"
             echo ""
-            echo "上架 Marketplace（一个包覆盖 Windows + Linux）："
-            echo '```bash'
-            echo "npx vsce publish --packagePath dist/flowsight-${{ steps.meta.outputs.version }}.vsix"
-            echo '```'
+            echo "- 扩展：\`$EXT_ID\`"
+            echo "- 版本：\`$VERSION\`（预发布：\`$PRERELEASE\`）"
+            echo "- 页面：https://marketplace.visualstudio.com/items?itemName=$EXT_ID"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -67,7 +67,13 @@ FlowSight/
 
 ## 四、 构建与发布（GitHub Actions）
 
-工作流：[`.github/workflows/release.yml`](./.github/workflows/release.yml)
+三个工作流分工明确：
+
+| 文件 | 触发 | 做什么 |
+| --- | --- | --- |
+| [`build.yml`](./.github/workflows/build.yml) | 被下面两个调用（`workflow_call`） | 测试 → 并行编译双引擎 → 组装通用 VSIX → 校验 → 上传 artifact |
+| [`ci.yml`](./.github/workflows/ci.yml) | push 任意分支、PR、手动 | 只跑 `build.yml`：编译打包 + 测试，**不发 Release、不上架** |
+| [`release.yml`](./.github/workflows/release.yml) | push tag `v*`、手动指定 tag | `build.yml` → 版本一致性硬校验 → GitHub Release → `vsce publish` 上架 Marketplace |
 
 **并行编译、单个产物**：`linux-x64` 与 `win32-x64` 各占一台 runner 并行编译 `flowsightd`，随后在一个 job 里把两套引擎一起打进 **同一个 VSIX**。该 VSIX 不声明 `TargetPlatform`，Windows 与 Linux 都能安装；运行时由扩展按 `process.platform` / `process.arch` 从 `extension/bin/<platform>-<arch>/` 选择对应引擎（见 `extension/src/daemonClient.ts`）。
 
@@ -76,22 +82,38 @@ FlowSight/
 | `flowsight-<version>.vsix` | 内含 `extension/bin/linux-x64/flowsightd` + `extension/bin/win32-x64/flowsightd.exe` |
 | `flowsight-<version>.vsix.sha256` | 安装包 SHA-256 校验值 |
 
-触发与去向：
-
-- **push tag `v*`** → 发布正式 Release（同名资产覆盖；tag 与 `extension/package.json` 版本不一致时输出告警）；
-- **手动 `workflow_dispatch`** → 发布到指定 tag，留空则用 `v<extension/package.json 版本>`；
-- **push `main`** → 更新滚动预发布 `latest`（旧版本资产自动清理），随时可取最新构建；
-- **pull_request** → 只编译校验，不上传 Release。
-
-打包后 `scripts/verify-vsix.py` 会校验：两套引擎都在包内、没有混入其它平台目录、`vsixmanifest` 未声明 `TargetPlatform`，任一不满足即中断流水线。
-
-发布到 Marketplace（一个包覆盖 Windows + Linux）：
+### 发一个新版本（四步）
 
 ```bash
-npx vsce publish --packagePath flowsight-0.1.1.vsix
+# 1. 改版本号（唯一版本源）
+npm --prefix extension version patch --no-git-tag-version   # 或手动编辑 extension/package.json
+
+# 2. 提交
+git add extension/package.json && git commit -m "chore(release): 0.1.2"
+
+# 3. 打 tag（tag 必须严格等于 v<package.json version>，否则流水线在 verify-version 直接失败）
+git tag -a v0.1.2 -m "FlowSight 0.1.2"
+
+# 4. 推送：先推分支（走 CI 验证），再推 tag（走发布）
+git push origin main && git push origin v0.1.2
 ```
 
-> 发布者 ID 为 **`FlowSight`**（`extension/package.json` 的 `publisher`）。首次发布前需在 Marketplace 创建同名 publisher，并 `vsce login FlowSight`；扩展唯一标识因此为 `FlowSight.flowsight`，与旧 `zenghuiJIA.flowsight` 视为两个扩展。
+`release.yml` 随后自动完成：校验 tag == `extension/package.json` 版本 → 上传 `flowsight-0.1.2.vsix` + sha256 到 Release → `vsce publish --skip-duplicate` 上架 Marketplace → 轮询 `vsce show` 确认版本已生效。
+
+### 上架所需的 secret
+
+仓库 Settings → Secrets and variables → Actions 添加 **`VSCE_PAT`**：
+
+- 在 <https://dev.azure.com> 生成 PAT，Scope 勾选 **Marketplace → Manage**（Organization 选 *All accessible organizations*）；
+- 该账号需对 Marketplace publisher **`FlowSight`** 有管理权限（扩展唯一标识为 `FlowSight.flowsight`）。
+
+未配置该 secret 时，`marketplace` job 会在发布前用明确报错中断，不会留下半发布状态。Release 已成功但 Marketplace 失败时，直接手动触发 `Release` 工作流并填入同一个 tag 即可重跑（`--skip-duplicate` 保证幂等）。
+
+### 预发布版本
+
+版本号带后缀即自动按预发布处理，例如 `0.2.0-beta.1` → tag `v0.2.0-beta.1`：GitHub Release 标记为 pre-release，Marketplace 用 `--pre-release` 发布（稳定版用户不会自动升级）。
+
+打包后 `scripts/verify-vsix.py` 会校验：两套引擎都在包内、没有混入其它平台目录、`vsixmanifest` 未声明 `TargetPlatform`，任一不满足即中断流水线。
 
 本地出包（只出当前主机平台的引擎，便于快速自测）：
 
@@ -100,4 +122,4 @@ bash scripts/build-vsix.sh                      # 自动推导平台
 VSIX_TARGET=linux-x64 bash scripts/build-vsix.sh
 ```
 
-> 若要新增平台（如 `linux-arm64`），在 `release.yml` 的 `build-daemon.matrix.include` 加一行、在 `package` 的组装步骤里加一条 `cp`，并在 `scripts/verify-vsix.py` 的 `ENGINES` 里补上目录名即可。
+> 若要新增平台（如 `linux-arm64`），在 `build.yml` 的 `build-daemon.matrix.include` 加一行、在 `package` 的组装步骤里加一条 `cp`，并在 `scripts/verify-vsix.py` 的 `ENGINES` 里补上目录名即可。
