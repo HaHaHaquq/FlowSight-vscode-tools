@@ -1,0 +1,25 @@
+name: diag-release-perm
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe release API with GITHUB_TOKEN
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          echo "--- 1) GET release by tag"
+          gh api "repos/${{ github.repository }}/releases/tags/v0.1.1" --jq '.id' ; echo "rc=$?"
+          echo "--- 2) PATCH release (name only)"
+          gh api -X PATCH "repos/${{ github.repository }}/releases/462876266" -f name="FlowSight v0.1.1" --jq '.id' ; echo "rc=$?"
+          echo "--- 3) GET release by weird tag refs/heads/main"
+          gh api "repos/${{ github.repository }}/releases/tags/refs%2Fheads%2Fmain" ; echo "rc=$?"
+          echo "--- 4) token scopes"
+          gh api -i "repos/${{ github.repository }}" 2>/dev/null | grep -i "x-accepted\|x-oauth-scopes" ; echo "rc=$?"
