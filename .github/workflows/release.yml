@@ -126,18 +126,37 @@ jobs:
             exit 1
           fi
 
+      # 用 gh 显式创建/更新：softprops/action-gh-release 在非 tag 触发（手动重跑）时会拿
+      # github.ref（refs/heads/main）去反查 Release 而失败，这里不依赖它的 ref 推断。
       - name: Create / update GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.gate.outputs.tag }}
-          name: FlowSight ${{ needs.gate.outputs.tag }}
-          prerelease: ${{ needs.build.outputs.prerelease }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          overwrite_files: true
-          files: |
-            dist/*.vsix
-            dist/*.sha256
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "更新已有 Release：$TAG"
+            gh release upload "$TAG" dist/*.vsix dist/*.sha256 --clobber
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --title "FlowSight $TAG" --prerelease
+            else
+              gh release edit "$TAG" --title "FlowSight $TAG" --prerelease=false
+            fi
+          else
+            echo "创建 Release：$TAG"
+            FLAGS=()
+            if [ "$PRERELEASE" = "true" ]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/*.vsix dist/*.sha256 \
+              --title "FlowSight $TAG" \
+              --generate-notes \
+              "${FLAGS[@]}"
+          fi
+          gh release view "$TAG" --json tagName,isPrerelease,assets \
+            --jq '{tag:.tagName, prerelease:.isPrerelease, assets:[.assets[].name]}'
 
       - name: Release summary
         shell: bash
