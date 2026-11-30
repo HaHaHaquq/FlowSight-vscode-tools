@@ -1,0 +1,15 @@
+# 统一换行符：CI 里的 bash / python 脚本必须是 LF，否则 Windows 检出后
+# 在 Linux runner 上会因 CRLF 报 `$'\r': command not found`。
+* text=auto
+
+*.sh      text eol=lf
+*.bash    text eol=lf
+*.py      text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+
+# 二进制/产物
+*.vsix    binary
+*.exe     binary
+*.png     binary
+*.ico     binary

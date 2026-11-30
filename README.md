@@ -62,3 +62,40 @@ FlowSight/
 1. 先读 **[AGENTS.md](./AGENTS.md)**：了解工程铁律、禁止事项与开发工作流；
 2. 细读 **[ARCHITECTURE.md](./ARCHITECTURE.md)**：掌握 Rust 核心数据结构、`flowsightd` JSON-RPC 接口契约、四级符号消歧算法、Linux/MCU 回调规则与前端双视图状态机；
 3. 按 **[IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md)** 的 `Phase 1 ➔ Phase 5` 顺序逐步实现并通过每一阶段的真实仓库基准验收。
+
+---
+
+## 四、 构建与发布（GitHub Actions）
+
+工作流：[`.github/workflows/release.yml`](./.github/workflows/release.yml)
+
+**并行出两套平台专用 VSIX**：`linux-x64` 与 `win32-x64` 各占一台 runner，各自编译本平台的 `flowsightd`，再打进同一个扩展 ID / 同一个版本号的 VSIX（VSIX 带 `TargetPlatform`，安装时由 VS Code 按平台匹配）。
+
+| 产物 | 说明 |
+| --- | --- |
+| `flowsight-<version>-linux-x64.vsix` | 内含 `extension/bin/linux-x64/flowsightd` |
+| `flowsight-<version>-win32-x64.vsix` | 内含 `extension/bin/win32-x64/flowsightd.exe` |
+| `*.vsix.sha256` | 对应安装包的 SHA-256 校验值 |
+
+触发与去向：
+
+- **push tag `v*`** → 发布正式 Release（同名资产覆盖；tag 与 `extension/package.json` 版本不一致时输出告警）；
+- **手动 `workflow_dispatch`** → 发布到指定 tag，留空则用 `v<extension/package.json 版本>`；
+- **push `main`** → 更新滚动预发布 `latest`（旧版本资产自动清理），随时可取最新构建；
+- **pull_request** → 只编译校验，不上传 Release。
+
+发布到 Marketplace（从 Release 页下载两个包后）：
+
+```bash
+npx vsce publish --packagePath flowsight-0.1.0-linux-x64.vsix --target linux-x64
+npx vsce publish --packagePath flowsight-0.1.0-win32-x64.vsix --target win32-x64
+```
+
+本地出包（只出当前主机平台）：
+
+```bash
+bash scripts/build-vsix.sh                      # 自动推导平台
+VSIX_TARGET=linux-x64 bash scripts/build-vsix.sh
+```
+
+> 新增平台（如 `linux-arm64`、`darwin-arm64`）只需在 `release.yml` 的 `matrix.include` 里加一行并补上对应 runner 的编译工具链；`scripts/verify-vsix.py` 已按平台目录名自动校验引擎是否进包。
