@@ -1,19 +1,30 @@
-use crate::ast_parser::parse_file_summary;
+use crate::ast_parser::{extract_active_includes, parse_file_summary};
 use crate::cache_store::{
-    blake3_bytes, default_cache_dir, file_mtime_and_size, hash_defines, load_cache, save_cache,
+    blake3_bytes, default_cache_dir, file_mtime_and_size, hash_defines, load_cache,
+    save_cache_merged, AsyncCacheWriter,
 };
-use crate::project_db::{discover_project_model, normalize_slash, read_text_auto, synthesize_compile_commands};
-use crate::stack_porting::{build_feature_chain, generate_porting_bundle, parse_su_text, scan_su_stack_usage_files};
+use crate::project_db::{
+    discover_project_model, is_header_ext, is_source_ext, normalize_slash, read_text_auto,
+    synthesize_compile_commands,
+};
+use crate::stack_porting::{
+    build_feature_chain, generate_porting_bundle, parse_su_text, scan_su_stack_usage_files,
+};
 use crate::symbol_graph::SymbolGraph;
 use crate::types::{
     ArchLayer, ButterflySliceResponse, CodeLensItemDto, CursorResolveResponse, FeatureChainResponse,
-    FeatureEntryDto, FileSymbolSummary, IndexProgressPayload, IndexReadyPayload,
-    PortingBundleResponse, SymbolNodeDto, WorkspaceInitSummary, WorkspaceProjectModel,
+    FeatureEntryDto, FileSymbolSummary, IndexProgressPayload,
+    IndexReadyPayload, PortingBundleResponse, ProjectSourceKind, SymbolNodeDto,
+    WorkspaceInitSummary, WorkspaceProjectModel,
 };
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const MAX_CLOSURE_HEADERS: usize = 4096;
+const CACHE_DEBOUNCE_MS: u64 = 1200;
 
 pub struct WorkspaceEngine {
     pub model: WorkspaceProjectModel,
@@ -21,6 +32,8 @@ pub struct WorkspaceEngine {
     pub summaries: HashMap<String, FileSymbolSummary>,
     pub su_stacks: HashMap<String, u32>,
     pub graph: SymbolGraph,
+    cache_writer: AsyncCacheWriter,
+    last_change_fast_patched: bool,
 }
 
 impl WorkspaceEngine {
@@ -51,7 +64,10 @@ impl WorkspaceEngine {
             active_target: t.map(|x| x.name.clone()).unwrap_or_default(),
             available_targets: model.targets.iter().map(|x| x.name.clone()).collect(),
             total_sources: t.map(|x| x.sources.len()).unwrap_or(0),
-            total_headers: model.all_header_files.len(),
+            total_headers: t
+                .map(|x| x.headers.len())
+                .filter(|&n| n > 0)
+                .unwrap_or(model.all_header_files.len()),
             include_dirs_count: t.map(|x| x.include_dirs.len()).unwrap_or(0),
             defines_count: t.map(|x| x.defines.len()).unwrap_or(0),
             arch_bits: t.map(|x| x.arch_bits).unwrap_or(64),
@@ -79,78 +95,157 @@ impl WorkspaceEngine {
 
         let cached_map = load_cache(&cache_dir, def_hash);
 
-        // Gather unique candidate files (headers + target sources) without any artificial count limit
-        let mut target_files: Vec<(String, PathBuf)> = Vec::new();
-        let mut seen_rel: HashSet<String> = HashSet::new();
+        on_progress(IndexProgressPayload {
+            percent: 10,
+            stage: "解析 Target #include 头文件闭包与增量缓存...".to_string(),
+            detail: String::new(),
+            indexed_files: 0,
+            total_files: 0,
+        });
 
-        let excluded: HashSet<PathBuf> = model
+        // Build target file set via active Target sources + explicit target headers +
+        // active-branch `#include` closure resolved strictly against `include_dirs` (and
+        // current-file parent directory). Avoids scanning thousands of unrelated chip SDK
+        // headers while automatically discovering external `../../SDK/inc` headers!
+        let excluded_keys: HashSet<String> = model
             .active_target()
-            .map(|t| t.excluded_files.iter().cloned().collect())
+            .map(|t| t.excluded_files.iter().map(|p| path_dedup_key(p)).collect())
             .unwrap_or_default();
 
-        let target_src_iter = model
+        let include_dirs: Vec<PathBuf> = model
             .active_target()
-            .map(|t| t.sources.as_slice())
-            .unwrap_or(&[]);
+            .map(|t| t.include_dirs.clone())
+            .unwrap_or_default();
 
-        for p in model.all_header_files.iter().chain(target_src_iter.iter()) {
-            if excluded.contains(p) {
-                continue;
+        let mut queue: VecDeque<PathBuf> = VecDeque::new();
+        let mut visited_keys: HashSet<String> = HashSet::new();
+        let mut seen_rel: HashSet<String> = HashSet::new();
+
+        let enqueue_path = |p: PathBuf,
+                                q: &mut VecDeque<PathBuf>,
+                                visited: &mut HashSet<String>| {
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if !is_source_ext(ext) && !is_header_ext(ext) {
+                return false;
             }
-            let rel = if let Ok(sub) = p.strip_prefix(&model.root_dir) {
-                normalize_slash(sub)
+            let key = path_dedup_key(&p);
+            if excluded_keys.contains(&key) {
+                return false;
+            }
+            if visited.insert(key) {
+                q.push_back(p);
+                true
             } else {
-                normalize_slash(p)
-            };
-            if seen_rel.insert(rel.clone()) {
-                target_files.push((rel, p.clone()));
+                false
+            }
+        };
+
+        if let Some(t) = model.active_target() {
+            for s in &t.sources {
+                enqueue_path(s.clone(), &mut queue, &mut visited_keys);
+            }
+            for h in &t.headers {
+                enqueue_path(h.clone(), &mut queue, &mut visited_keys);
+            }
+            // Header-only bare directory fallback (0 sources discovered)
+            if model.source_kind == ProjectSourceKind::IncludeInferred && t.sources.is_empty() {
+                for h in &model.all_header_files {
+                    enqueue_path(h.clone(), &mut queue, &mut visited_keys);
+                }
             }
         }
 
-        let total_files = target_files.len();
-        on_progress(IndexProgressPayload {
-            percent: 10,
-            stage: "比对文件指纹与增量缓存...".to_string(),
-            detail: format!("共发现 {} 个 C/C++ 文件", total_files),
-            indexed_files: 0,
-            total_files,
-        });
-
-        let mut summaries: HashMap<String, FileSymbolSummary> = HashMap::with_capacity(total_files);
+        let mut summaries: HashMap<String, FileSymbolSummary> = HashMap::new();
         let mut to_parse_headers: Vec<(String, PathBuf, String, u128, u64, [u8; 32])> = Vec::new();
         let mut to_parse_sources: Vec<(String, PathBuf, String, u128, u64, [u8; 32])> = Vec::new();
         let mut cache_hit_count = 0usize;
+        let mut discovered_headers = 0usize;
+        let mut bfs_defines = defines_map.clone();
+        let mut inc_resolve_cache: HashMap<(String, String), Option<PathBuf>> = HashMap::new();
 
-        for (rel, abs) in &target_files {
-            let (mtime_ns, file_size) = file_mtime_and_size(abs);
-            if let Some(prev) = cached_map.get(rel) {
+        while let Some(abs) = queue.pop_front() {
+            let rel = to_workspace_rel(&model.root_dir, &abs);
+            if !seen_rel.insert(rel.clone()) {
+                continue;
+            }
+            let is_hdr = is_header_path(&rel);
+            let is_cfg_hdr = is_hdr && is_config_header_name(&rel);
+
+            let (mtime_ns, file_size) = file_mtime_and_size(&abs);
+            let mut active_includes: Option<Vec<String>> = None;
+
+            if let Some(prev) = cached_map.get(&rel) {
                 if prev.mtime_ns == mtime_ns && prev.file_size == file_size && mtime_ns != 0 {
                     cache_hit_count += 1;
+                    active_includes = Some(prev.includes.clone());
+                    if is_cfg_hdr {
+                        merge_non_guard_defines(&mut bfs_defines, &prev.all_defines);
+                    }
                     summaries.insert(rel.clone(), prev.clone());
-                    continue;
                 }
             }
-            let Some(text) = read_text_auto(abs) else {
-                continue;
-            };
-            let chash = blake3_bytes(text.as_bytes());
-            if let Some(prev) = cached_map.get(rel) {
-                if prev.content_hash == chash {
-                    let mut updated = prev.clone();
-                    updated.mtime_ns = mtime_ns;
-                    updated.file_size = file_size;
-                    cache_hit_count += 1;
-                    summaries.insert(rel.clone(), updated);
+
+            if active_includes.is_none() {
+                let Some(text) = read_text_auto(&abs) else {
                     continue;
+                };
+                let chash = blake3_bytes(text.as_bytes());
+                if let Some(prev) = cached_map.get(&rel) {
+                    if prev.content_hash == chash {
+                        let mut updated = prev.clone();
+                        updated.mtime_ns = mtime_ns;
+                        updated.file_size = file_size;
+                        cache_hit_count += 1;
+                        active_includes = Some(updated.includes.clone());
+                        if is_cfg_hdr {
+                            merge_non_guard_defines(&mut bfs_defines, &updated.all_defines);
+                        }
+                        summaries.insert(rel.clone(), updated);
+                    }
+                }
+                if active_includes.is_none() {
+                    let (incs, cfg_defs) =
+                        extract_active_includes(&text, &bfs_defines, strict_macros, is_cfg_hdr);
+                    if is_cfg_hdr {
+                        merge_non_guard_defines(&mut bfs_defines, &cfg_defs);
+                    }
+                    active_includes = Some(incs);
+                    if is_hdr {
+                        to_parse_headers.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
+                    } else {
+                        to_parse_sources.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
+                    }
                 }
             }
-            let low = rel.to_ascii_lowercase();
-            if low.ends_with(".h") || low.ends_with(".hpp") || low.ends_with(".hh") || low.ends_with(".hxx") {
-                to_parse_headers.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
-            } else {
-                to_parse_sources.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
+
+            if let Some(incs) = active_includes {
+                for inc in incs {
+                    if discovered_headers >= MAX_CLOSURE_HEADERS {
+                        break;
+                    }
+                    if let Some(resolved) = resolve_include_path(
+                        &abs,
+                        &inc,
+                        &include_dirs,
+                        &model.root_dir,
+                        &mut inc_resolve_cache,
+                    ) {
+                        if enqueue_path(resolved, &mut queue, &mut visited_keys) {
+                            discovered_headers += 1;
+                        }
+                    }
+                }
             }
         }
+
+        let total_files = summaries.len() + to_parse_headers.len() + to_parse_sources.len();
+        on_progress(IndexProgressPayload {
+            percent: 20,
+            stage: "比对文件指纹与增量缓存...".to_string(),
+            detail: format!("Target 闭包共 {} 个 C/C++ 文件 (缓存命中 {})", total_files, cache_hit_count),
+            indexed_files: cache_hit_count,
+            total_files,
+        });
 
         // Controlled rayon threadpool (max(1, cpus / 2), capped at 6) to avoid CPU spikes!
         let cpus = std::thread::available_parallelism()
@@ -284,7 +379,7 @@ impl WorkspaceEngine {
         }
 
         if !to_parse_headers.is_empty() || !to_parse_sources.is_empty() {
-            let _ = save_cache(&cache_dir, def_hash, &summaries);
+            let _ = save_cache_merged(&cache_dir, def_hash, &summaries);
         }
 
         on_progress(IndexProgressPayload {
@@ -331,18 +426,24 @@ impl WorkspaceEngine {
             summaries,
             su_stacks,
             graph,
+            cache_writer: AsyncCacheWriter::new(Duration::from_millis(CACHE_DEBOUNCE_MS)),
+            last_change_fast_patched: false,
         };
         (engine, payload)
     }
 
-    /// Incremental single-file reparse (< 5ms) when a file is edited or saved in VS Code.
-    pub fn did_change_file(
-        &mut self,
-        file_path: &str,
-        content_override: Option<&str>,
-    ) -> Result<(usize, u64), String> {
-        let started = Instant::now();
-        let abs = {
+    pub fn flush_cache(&self) {
+        self.cache_writer.flush();
+    }
+
+    pub fn last_change_fast_patched(&self) -> bool {
+        self.last_change_fast_patched
+    }
+
+    /// Lazily index a C/C++ source or header file (plus its missing `#include` closure)
+    /// when the user opens or places the cursor in a file not covered by initial Target closure.
+    pub fn ensure_file_indexed(&mut self, file_path: &str) -> bool {
+        let abs_raw = {
             let p = Path::new(file_path);
             if p.is_absolute() {
                 p.to_path_buf()
@@ -350,6 +451,38 @@ impl WorkspaceEngine {
                 self.model.root_dir.join(p)
             }
         };
+        if !abs_raw.is_file() {
+            return false;
+        }
+        let ext = abs_raw.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !is_source_ext(ext) && !is_header_ext(ext) {
+            return false;
+        }
+        let rel = self.graph.to_rel_path(file_path);
+        if self.summaries.contains_key(&rel) {
+            return false;
+        }
+        self.did_change_file(file_path, None).is_ok()
+    }
+
+    /// Incremental single-file reparse (< 5ms) when a file is edited or saved in VS Code.
+    /// Uses content-hash short-circuiting, O(1-file) local graph patching when the file's
+    /// global interface is unchanged, and debounced background cache persistence.
+    pub fn did_change_file(
+        &mut self,
+        file_path: &str,
+        content_override: Option<&str>,
+    ) -> Result<(usize, u64), String> {
+        let started = Instant::now();
+        let abs_raw = {
+            let p = Path::new(file_path);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.model.root_dir.join(p)
+            }
+        };
+        let abs = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
         let rel = self.graph.to_rel_path(file_path);
         let text = match content_override {
             Some(c) => c.to_string(),
@@ -358,6 +491,16 @@ impl WorkspaceEngine {
         let (mtime_ns, file_size) = file_mtime_and_size(&abs);
         let chash = blake3_bytes(text.as_bytes());
 
+        // Fast short-circuit if file content did not actually change (e.g. repeated Ctrl+S)
+        if let Some(prev) = self.summaries.get_mut(&rel) {
+            if prev.content_hash == chash {
+                prev.mtime_ns = mtime_ns;
+                prev.file_size = file_size;
+                self.last_change_fast_patched = true;
+                return Ok((prev.functions.len(), started.elapsed().as_millis() as u64));
+            }
+        }
+
         let active_defines: Vec<(String, Option<String>)> = self
             .model
             .active_target()
@@ -365,6 +508,86 @@ impl WorkspaceEngine {
             .unwrap_or_default();
         let defines_map: HashMap<String, Option<String>> = active_defines.iter().cloned().collect();
         let strict_macros = !defines_map.is_empty();
+
+        // Pull in any newly `#include`d headers that are not yet indexed in `self.summaries`
+        let include_dirs: Vec<PathBuf> = self
+            .model
+            .active_target()
+            .map(|t| t.include_dirs.clone())
+            .unwrap_or_default();
+        let mut inc_resolve_cache: HashMap<(String, String), Option<PathBuf>> = HashMap::new();
+        let mut newly_indexed_headers: Vec<(String, FileSymbolSummary)> = Vec::new();
+        let mut extra_consts = self.graph.const_map.clone();
+        let mut extra_var_types = self.graph.var_types.clone();
+
+        let (initial_incs, _) = extract_active_includes(&text, &defines_map, strict_macros, false);
+        let mut pending_hdrs: VecDeque<PathBuf> = VecDeque::new();
+        let mut seen_new_keys: HashSet<String> = HashSet::new();
+        for inc in initial_incs {
+            if let Some(resolved) =
+                resolve_include_path(&abs, &inc, &include_dirs, &self.model.root_dir, &mut inc_resolve_cache)
+            {
+                let h_rel = to_workspace_rel(&self.model.root_dir, &resolved);
+                if !self.summaries.contains_key(&h_rel) && seen_new_keys.insert(path_dedup_key(&resolved)) {
+                    pending_hdrs.push_back(resolved);
+                }
+            }
+        }
+
+        while let Some(h_abs) = pending_hdrs.pop_front() {
+            if newly_indexed_headers.len() >= 256 {
+                break;
+            }
+            let h_rel = to_workspace_rel(&self.model.root_dir, &h_abs);
+            if self.summaries.contains_key(&h_rel) {
+                continue;
+            }
+            let Some(h_text) = read_text_auto(&h_abs) else {
+                continue;
+            };
+            let (h_mt, h_sz) = file_mtime_and_size(&h_abs);
+            let h_chash = blake3_bytes(h_text.as_bytes());
+            let h_sum = parse_file_summary(
+                &h_rel,
+                &h_abs,
+                &h_text,
+                h_mt,
+                h_sz,
+                h_chash,
+                &defines_map,
+                strict_macros,
+                &extra_consts,
+                &extra_var_types,
+            );
+            for (k, v) in &h_sum.const_macros {
+                extra_consts.entry(k.clone()).or_insert(*v);
+            }
+            for g in &h_sum.globals {
+                if !g.base_type.is_empty() {
+                    extra_var_types
+                        .entry(g.name.clone())
+                        .or_insert_with(|| g.base_type.clone());
+                }
+            }
+            for sub_inc in &h_sum.includes {
+                if let Some(resolved) = resolve_include_path(
+                    &h_abs,
+                    sub_inc,
+                    &include_dirs,
+                    &self.model.root_dir,
+                    &mut inc_resolve_cache,
+                ) {
+                    let sub_rel = to_workspace_rel(&self.model.root_dir, &resolved);
+                    if !self.summaries.contains_key(&sub_rel)
+                        && seen_new_keys.insert(path_dedup_key(&resolved))
+                    {
+                        pending_hdrs.push_back(resolved);
+                    }
+                }
+            }
+            self.summaries.insert(h_rel.clone(), h_sum.clone());
+            newly_indexed_headers.push((h_rel, h_sum));
+        }
 
         let sum = parse_file_summary(
             &rel,
@@ -375,16 +598,36 @@ impl WorkspaceEngine {
             chash,
             &defines_map,
             strict_macros,
-            &self.graph.const_map,
-            &HashMap::new(),
+            &extra_consts,
+            &extra_var_types,
         );
         let updated_symbols = sum.functions.len();
-        self.summaries.insert(rel, sum);
-        self.graph = SymbolGraph::build(&self.model, &self.summaries, &self.su_stacks);
+        let old_sum = self.summaries.insert(rel.clone(), sum.clone());
+
+        let patched = if newly_indexed_headers.is_empty() {
+            if let Some(ref prev) = old_sum {
+                self.graph
+                    .try_patch_single_file(&rel, prev, &sum, &self.su_stacks, &self.summaries)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        self.last_change_fast_patched = patched;
+        if !patched {
+            self.graph = SymbolGraph::build(&self.model, &self.summaries, &self.su_stacks);
+        }
 
         if content_override.is_none() {
             let def_hash = hash_defines(&active_defines);
-            let _ = save_cache(&self.cache_dir, def_hash, &self.summaries);
+            for (h_rel, h_sum) in newly_indexed_headers {
+                self.cache_writer
+                    .schedule_dirty(&self.cache_dir, def_hash, h_rel, h_sum);
+            }
+            self.cache_writer
+                .schedule_dirty(&self.cache_dir, def_hash, rel, sum);
         }
 
         Ok((updated_symbols, started.elapsed().as_millis() as u64))
@@ -392,6 +635,7 @@ impl WorkspaceEngine {
 
     pub fn switch_target(&mut self, target_name: &str) -> Result<IndexReadyPayload, String> {
         let started = Instant::now();
+        self.flush_cache();
         let idx = self
             .model
             .targets
@@ -508,6 +752,116 @@ impl WorkspaceEngine {
         hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
         hits.into_iter().take(limit).map(|(n, _)| n.clone()).collect()
     }
+}
+
+fn path_dedup_key(p: &Path) -> String {
+    let norm = normalize_slash(p);
+    #[cfg(windows)]
+    {
+        norm.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        norm
+    }
+}
+
+fn to_workspace_rel(root_dir: &Path, abs: &Path) -> String {
+    if let Ok(sub) = abs.strip_prefix(root_dir) {
+        normalize_slash(sub)
+    } else {
+        normalize_slash(abs)
+    }
+}
+
+fn is_header_path(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    low.ends_with(".h")
+        || low.ends_with(".hpp")
+        || low.ends_with(".hh")
+        || low.ends_with(".hxx")
+}
+
+fn is_config_header_name(rel: &str) -> bool {
+    let fname = Path::new(rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    fname.contains("conf") || fname.contains("cfg")
+}
+
+fn merge_non_guard_defines(
+    dst: &mut HashMap<String, Option<String>>,
+    src: &HashMap<String, Option<String>>,
+) {
+    for (k, v) in src {
+        let up = k.to_ascii_uppercase();
+        if v.is_none()
+            && (up.ends_with("_H") || up.ends_with("_H_") || up.ends_with("_H__") || up.ends_with("_HPP"))
+        {
+            continue;
+        }
+        dst.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+}
+
+fn resolve_include_path(
+    from_abs: &Path,
+    inc: &str,
+    include_dirs: &[PathBuf],
+    root_dir: &Path,
+    cache: &mut HashMap<(String, String), Option<PathBuf>>,
+) -> Option<PathBuf> {
+    let inc_clean = inc.trim().replace('\\', "/");
+    if inc_clean.is_empty() {
+        return None;
+    }
+
+    // 1. Relative to current file's parent directory
+    if let Some(parent) = from_abs.parent() {
+        let pkey = (path_dedup_key(parent), inc_clean.clone());
+        if let Some(cached) = cache.get(&pkey) {
+            if cached.is_some() {
+                return cached.clone();
+            }
+        } else {
+            let cand = parent.join(&inc_clean);
+            let res = if cand.is_file() {
+                Some(fs::canonicalize(&cand).unwrap_or(cand))
+            } else {
+                None
+            };
+            cache.insert(pkey, res.clone());
+            if res.is_some() {
+                return res;
+            }
+        }
+    }
+
+    // 2. Active target's ordered `include_dirs` (and workspace root fallback), cached globally
+    let gkey = (String::new(), inc_clean.clone());
+    if let Some(cached) = cache.get(&gkey) {
+        return cached.clone();
+    }
+
+    for idir in include_dirs {
+        let cand = idir.join(&inc_clean);
+        if cand.is_file() {
+            let res = Some(fs::canonicalize(&cand).unwrap_or(cand));
+            cache.insert(gkey, res.clone());
+            return res;
+        }
+    }
+
+    let root_cand = root_dir.join(&inc_clean);
+    let res = if root_cand.is_file() {
+        Some(fs::canonicalize(&root_cand).unwrap_or(root_cand))
+    } else {
+        None
+    };
+    cache.insert(gkey, res.clone());
+    res
 }
 
 #[cfg(test)]
@@ -703,5 +1057,298 @@ public:
             WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
         let (_, ready2) = WorkspaceEngine::build_from_model(model2, cache_dir2, |_| {});
         assert_eq!(ready2.cache_hit_count, ready2.total_files);
+    }
+
+    #[test]
+    fn test_mh242x_vcp_inline_ifdef_usbd_init_resolved() {
+        let p = Path::new(r"D:\13_JBYWorkSpace\Mh-Sdk\mcu\MH242x\software\SDK\ModuleTest\USB_Device_Examples\VCP");
+        if !p.exists() {
+            return;
+        }
+        let tmp_cache = tempfile::tempdir().unwrap();
+        let (model, cache_dir, _) =
+            WorkspaceEngine::prepare_model(p, Some(tmp_cache.path()), None, None);
+        let (engine, ready) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+        println!(
+            "ChainAnalysis_Plugins VCP: files={} symbols={} edges={} entries={} elapsed={}ms",
+            ready.total_files, ready.total_symbols, ready.total_edges, engine.graph.entries.len(), ready.elapsed_ms
+        );
+        let main_node = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "main")
+            .expect("main() must exist");
+        let usbd_init_node = engine
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "USBD_Init")
+            .expect("USBD_Init() must exist");
+        let has_edge = engine
+            .graph
+            .edges
+            .values()
+            .any(|e| e.source == main_node.id && e.target == usbd_init_node.id);
+        assert!(has_edge, "main -> USBD_Init edge must be resolved despite inline #ifdef!");
+    }
+
+    #[test]
+    fn test_target_header_closure_filters_unrelated_sdk_and_loads_external_inc() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdk = dir.path();
+        fs::create_dir_all(sdk.join("Libraries/MH2030B/inc")).unwrap();
+        fs::create_dir_all(sdk.join("Libraries/MH2020/inc")).unwrap();
+        fs::create_dir_all(sdk.join("Demos/IAP/src")).unwrap();
+
+        // Active chip headers (with include guards and nested #include + chip selector)
+        fs::write(
+            sdk.join("Libraries/MH2030B/inc/mh20xx_dispatch.h"),
+            r#"
+#ifndef MH20XX_DISPATCH_H
+#define MH20XX_DISPATCH_H
+#if defined(MH2030B)
+#include "mh2030b.h"
+#elif defined(MH2020)
+#include "mh2020.h"
+#endif
+#endif
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            sdk.join("Libraries/MH2030B/inc/mh2030b.h"),
+            r#"
+#ifndef MH2030B_H
+#define MH2030B_H
+#define CHIP_BUF_LEN 128
+typedef struct {
+    unsigned char buf[CHIP_BUF_LEN];
+} chip_frame_t;
+static inline void chip_30b_kick(void) {}
+#endif
+"#,
+        )
+        .unwrap();
+
+        // Unrelated chip headers (must NOT be indexed!)
+        fs::write(
+            sdk.join("Libraries/MH2020/inc/mh2020.h"),
+            "#ifndef MH2020_H\n#define MH2020_H\n#define CHIP_BUF_LEN 9999\nstatic inline void chip_20_dead(void) {}\n#endif\n",
+        )
+        .unwrap();
+        for i in 0..20 {
+            fs::write(
+                sdk.join(format!("Libraries/MH2020/inc/unrelated_{}.h", i)),
+                format!("static inline void dead_fn_{}(void) {{}}\n", i),
+            )
+            .unwrap();
+        }
+
+        // Unincluded header sitting inside active include dir (for lazy open test)
+        let extra_hdr = sdk.join("Libraries/MH2030B/inc/extra_util.h");
+        fs::write(
+            &extra_hdr,
+            "#ifndef EXTRA_UTIL_H\n#define EXTRA_UTIL_H\nstatic inline int util_add(int a, int b) { return a + b; }\n#endif\n",
+        )
+        .unwrap();
+
+        // Demo source + Keil .uvprojx pointing to external ../../Libraries/MH2030B/inc
+        fs::write(
+            sdk.join("Demos/IAP/src/main.c"),
+            r#"
+#include "mh20xx_dispatch.h"
+int main(void) {
+    chip_frame_t f;
+    chip_30b_kick();
+    return sizeof(f);
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            sdk.join("Demos/IAP/iap.uvprojx"),
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
+<Project>
+  <Targets>
+    <Target>
+      <TargetName>MH2030B_IAP</TargetName>
+      <TargetOption>
+        <TargetCommonOption><uAC6>0</uAC6></TargetCommonOption>
+        <TargetArmAds>
+          <Cads>
+            <VariousControls>
+              <Define>MH2030B,USE_STDPERIPH_DRIVER</Define>
+              <IncludePath>..\..\Libraries\MH2030B\inc</IncludePath>
+            </VariousControls>
+          </Cads>
+        </TargetArmAds>
+      </TargetOption>
+      <Groups>
+        <Group>
+          <GroupName>App</GroupName>
+          <Files>
+            <File><FilePath>.\src\main.c</FilePath></File>
+          </Files>
+        </Group>
+      </Groups>
+    </Target>
+  </Targets>
+</Project>
+"#,
+        )
+        .unwrap();
+
+        // Case 1: Open sub-project `Demos/IAP` -> external `../../Libraries/MH2030B/inc` headers MUST be indexed!
+        let storage1 = dir.path().join(".storage1");
+        let (model1, cache1, _) =
+            WorkspaceEngine::prepare_model(&sdk.join("Demos/IAP"), Some(&storage1), None, None);
+        let (mut engine1, ready1) = WorkspaceEngine::build_from_model(model1, cache1, |_| {});
+
+        assert_eq!(ready1.total_files, 3, "Only main.c + mh20xx_dispatch.h + mh2030b.h should be indexed");
+        assert!(engine1.graph.nodes.values().any(|n| n.name == "chip_30b_kick"));
+        assert!(!engine1.graph.nodes.values().any(|n| n.name == "chip_20_dead"));
+        assert!(!engine1.graph.nodes.values().any(|n| n.name == "util_add"));
+        assert_eq!(engine1.graph.const_map.get("CHIP_BUF_LEN"), Some(&128));
+
+        // On-demand lazy indexing when cursor opens unindexed `extra_util.h`
+        let extra_str = extra_hdr.to_string_lossy().to_string();
+        assert!(engine1.ensure_file_indexed(&extra_str));
+        let cur = engine1.resolve_at_cursor(&extra_str, 3, 20);
+        assert_eq!(cur.focus_symbol.as_ref().map(|s| s.name.as_str()), Some("util_add"));
+
+        // Case 2: Open full SDK root -> still ONLY indexes active Keil target closure (3 files, NOT 20 unrelated headers!)
+        let storage2 = dir.path().join(".storage2");
+        let (model2, cache2, _) = WorkspaceEngine::prepare_model(sdk, Some(&storage2), None, None);
+        let (_, ready2) = WorkspaceEngine::build_from_model(model2, cache2, |_| {});
+        assert_eq!(ready2.total_files, 3, "SDK root open must NOT scan 20 unrelated chip headers");
+
+        // Warm open hits 100% cache
+        let (model3, cache3, _) = WorkspaceEngine::prepare_model(sdk, Some(&storage2), None, None);
+        let (_, ready3) = WorkspaceEngine::build_from_model(model3, cache3, |_| {});
+        assert_eq!(ready3.cache_hit_count, ready3.total_files);
+    }
+
+    #[test]
+    fn test_incremental_fast_patch_equivalence_and_async_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("inc")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(
+            root.join("inc/common.h"),
+            r#"
+#ifndef COMMON_H
+#define COMMON_H
+typedef struct { int x; int y; } point_t;
+extern point_t g_pt;
+void leaf_a(void);
+void leaf_b(void);
+#endif
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("src/leaf.c"),
+            r#"
+#include "common.h"
+point_t g_pt;
+void leaf_a(void) { g_pt.x = 1; }
+void leaf_b(void) { g_pt.y = 2; }
+"#,
+        )
+        .unwrap();
+
+        let app_c = root.join("src/app.c");
+        let app_v1 = r#"
+#include "common.h"
+int main(void) {
+    leaf_a();
+    return 0;
+}
+"#;
+        fs::write(&app_c, app_v1).unwrap();
+
+        let storage = dir.path().join(".storage");
+        let (model, cache_dir, _) =
+            WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
+        let (mut engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
+
+        // 1. Repeated save with identical content -> instant no-op short-circuit
+        engine.did_change_file(&app_c.to_string_lossy(), None).unwrap();
+        assert!(engine.last_change_fast_patched());
+
+        // 2. Edit function body only (switch leaf_a -> leaf_b, add local stack array) -> MUST hit fast-path!
+        let app_v2 = r#"
+#include "common.h"
+int main(void) {
+    unsigned char scratch[64];
+    scratch[0] = 1;
+    leaf_b();
+    return scratch[0];
+}
+"#;
+        fs::write(&app_c, app_v2).unwrap();
+        engine.did_change_file(&app_c.to_string_lossy(), None).unwrap();
+        assert!(
+            engine.last_change_fast_patched(),
+            "Body-only edit in .c must take O(1-file) fast-patch path!"
+        );
+
+        // Verify strict equivalence against fresh full SymbolGraph::build
+        let full = SymbolGraph::build(&engine.model, &engine.summaries, &engine.su_stacks);
+        assert_eq!(engine.graph.nodes.len(), full.nodes.len());
+        for (id, full_node) in &full.nodes {
+            let patched_node = engine.graph.nodes.get(id).expect("node id mismatch");
+            assert_eq!(patched_node.stack_bytes, full_node.stack_bytes);
+            assert_eq!(patched_node.line_start, full_node.line_start);
+            assert_eq!(patched_node.line_end, full_node.line_end);
+            assert_eq!(
+                patched_node.unexpanded_incoming_count,
+                full_node.unexpanded_incoming_count
+            );
+            assert_eq!(
+                patched_node.unexpanded_outgoing_count,
+                full_node.unexpanded_outgoing_count
+            );
+        }
+        let edge_sig = |g: &SymbolGraph| -> HashSet<(String, String, Option<usize>)> {
+            g.edges
+                .values()
+                .map(|e| (e.source.clone(), e.target.clone(), e.call_site_line))
+                .collect()
+        };
+        assert_eq!(edge_sig(&engine.graph), edge_sig(&full));
+
+        // 3. Edit global interface (add new function) -> MUST safely fall back to full rebuild
+        let app_v3 = r#"
+#include "common.h"
+void extra_helper(void) { leaf_a(); }
+int main(void) {
+    extra_helper();
+    leaf_b();
+    return 0;
+}
+"#;
+        fs::write(&app_c, app_v3).unwrap();
+        engine.did_change_file(&app_c.to_string_lossy(), None).unwrap();
+        assert!(
+            !engine.last_change_fast_patched(),
+            "Adding a new function must fall back to full SymbolGraph::build"
+        );
+        assert!(engine.graph.nodes.values().any(|n| n.name == "extra_helper"));
+
+        // 4. Flush async cache writer and verify next warm open hits 100% cache with updated content
+        engine.flush_cache();
+        let (model_warm, cache_warm, _) =
+            WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
+        let (engine_warm, ready_warm) =
+            WorkspaceEngine::build_from_model(model_warm, cache_warm, |_| {});
+        assert_eq!(ready_warm.cache_hit_count, ready_warm.total_files);
+        assert!(engine_warm.graph.nodes.values().any(|n| n.name == "extra_helper"));
     }
 }

@@ -223,12 +223,15 @@ pub fn handle_request(
             };
             let line = params.get("line1Based").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
             let col = params.get("column0Based").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let guard = state.lock().unwrap();
-            let Some(engine) = guard.engine.as_ref() else {
+            let mut guard = state.lock().unwrap();
+            let Some(engine) = guard.engine.as_mut() else {
                 transport.send_response(id, json!({ "focusSymbol": null, "matchedBy": "INDEXING" }));
                 return;
             };
-            let res = engine.resolve_at_cursor(file_path, line, col);
+            let mut res = engine.resolve_at_cursor(file_path, line, col);
+            if res.matched_by == "NO_FILE_INDEX" && engine.ensure_file_indexed(file_path) {
+                res = engine.resolve_at_cursor(file_path, line, col);
+            }
             transport.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
         }
         "graph/getButterflySlice" => {
@@ -335,6 +338,11 @@ pub fn handle_request(
             transport.send_response(id, json!({ "symbols": symbols }));
         }
         "shutdown" => {
+            if let Ok(guard) = state.lock() {
+                if let Some(engine) = guard.engine.as_ref() {
+                    engine.flush_cache();
+                }
+            }
             transport.send_response(id, Value::Null);
             std::process::exit(0);
         }

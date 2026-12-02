@@ -1,12 +1,14 @@
 use crate::ast_parser::sizeof_c_type;
-use crate::callback_solver::solve_all_callbacks;
+use crate::callback_solver::{
+    is_async_trigger_primitive, is_known_async_primitive, solve_all_callbacks,
+};
 use crate::preprocessor::eval_const_expr;
 use crate::project_db::normalize_slash;
 use crate::types::{
-    make_symbol_id, ArchLayer, ButterflySliceResponse, CodeLensItemDto, CursorResolveResponse,
-    DomainProfile, EdgeKind, EdgeRelationType, EntryCategory, FeatureEntryDto, FileSymbolSummary,
-    FuncSummary, GlobalVarSummary, LocalVarDto, RelationEdgeDto, ResolvedEdge, SymbolNodeDto,
-    TypeDefSummary, WorkspaceProjectModel,
+    make_symbol_id, ArchLayer, AstDirectCall, ButterflySliceResponse, CodeLensItemDto,
+    CursorResolveResponse, DomainProfile, EdgeKind, EdgeRelationType, EntryCategory,
+    FeatureEntryDto, FileSymbolSummary, FuncSummary, GlobalVarSummary, LocalVarDto,
+    RelationEdgeDto, ResolvedEdge, SymbolNodeDto, TypeDefSummary, WorkspaceProjectModel,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -26,9 +28,17 @@ pub struct SymbolGraph {
     pub type_map: HashMap<String, TypeDefSummary>,
     pub const_map: HashMap<String, i64>,
     pub globals_by_name: HashMap<String, GlobalVarSummary>,
+    pub var_types: HashMap<String, String>,
     pub rtos_task_stacks: HashMap<String, u32>,
     pub su_calibrated_count: usize,
     pub entries: Vec<FeatureEntryDto>,
+    // Cached resolver indices enabling O(single-file) incremental graph patching
+    name_to_ids: HashMap<String, Vec<String>>,
+    tu_name_lookup: HashMap<(String, String), String>,
+    weak_ids: HashSet<String>,
+    active_sources: HashSet<String>,
+    header_decls: HashMap<String, HashSet<String>>,
+    next_edge_seq: usize,
 }
 
 impl SymbolGraph {
@@ -44,6 +54,7 @@ impl SymbolGraph {
         let mut type_map: HashMap<String, TypeDefSummary> = HashMap::new();
         let mut const_map: HashMap<String, i64> = HashMap::new();
         let mut globals_by_name: HashMap<String, GlobalVarSummary> = HashMap::new();
+        let mut var_types: HashMap<String, String> = HashMap::new();
 
         for s in summaries.values() {
             for (k, v) in &s.const_macros {
@@ -60,6 +71,11 @@ impl SymbolGraph {
                     .or_insert_with(|| td.clone());
             }
             for g in &s.globals {
+                if !g.base_type.is_empty() {
+                    var_types
+                        .entry(g.name.clone())
+                        .or_insert_with(|| g.base_type.clone());
+                }
                 globals_by_name.entry(g.name.clone()).or_insert_with(|| g.clone());
             }
         }
@@ -543,13 +559,450 @@ impl SymbolGraph {
             type_map,
             const_map,
             globals_by_name,
+            var_types,
             rtos_task_stacks: cb_res.rtos_task_stacks,
             su_calibrated_count,
             entries: Vec::new(),
+            name_to_ids,
+            tu_name_lookup,
+            weak_ids,
+            active_sources,
+            header_decls,
+            next_edge_seq: edge_seq,
         };
 
         graph.entries = graph.discover_entries(summaries);
         graph
+    }
+
+    /// Fast-path single-file incremental graph patch for `.c/.cpp` body edits whose global
+    /// interface (exported symbols, types, macros, globals, includes, and callback bindings)
+    /// did not change. Returns `true` when patched in-place (`O(functions in 1 file)`), or
+    /// `false` if a full `SymbolGraph::build` is required.
+    pub fn try_patch_single_file(
+        &mut self,
+        rel_file: &str,
+        old_sum: &FileSymbolSummary,
+        new_sum: &FileSymbolSummary,
+        su_stacks: &HashMap<String, u32>,
+        all_summaries: &HashMap<String, FileSymbolSummary>,
+    ) -> bool {
+        if old_sum.is_header || new_sum.is_header {
+            return false;
+        }
+        if old_sum.includes != new_sum.includes
+            || old_sum.const_macros != new_sum.const_macros
+            || old_sum.type_defs != new_sum.type_defs
+            || old_sum.globals != new_sum.globals
+            || old_sum.declarations != new_sum.declarations
+            || old_sum.top_level_macros != new_sum.top_level_macros
+        {
+            return false;
+        }
+
+        fn build_fn_map<'a>(
+            rel_file: &str,
+            funcs: &'a [FuncSummary],
+        ) -> HashMap<String, &'a FuncSummary> {
+            let mut map = HashMap::with_capacity(funcs.len());
+            for f in funcs {
+                let sid = make_symbol_id(
+                    rel_file,
+                    &f.name,
+                    &f.qualified_name,
+                    f.is_static,
+                    f.class_name.as_deref(),
+                    f.params.len(),
+                );
+                map.insert(sid, f);
+            }
+            map
+        }
+
+        let old_fns = build_fn_map(rel_file, &old_sum.functions);
+        let new_fns = build_fn_map(rel_file, &new_sum.functions);
+        if old_fns.len() != new_fns.len() {
+            return false;
+        }
+
+        for (sid, old_f) in &old_fns {
+            let Some(new_f) = new_fns.get(sid) else {
+                return false;
+            };
+            if !self.nodes.contains_key(sid) {
+                return false;
+            }
+            if old_f.name != new_f.name
+                || old_f.qualified_name != new_f.qualified_name
+                || old_f.class_name != new_f.class_name
+                || old_f.is_static != new_f.is_static
+                || old_f.is_weak != new_f.is_weak
+                || old_f.is_isr != new_f.is_isr
+                || old_f.is_virtual != new_f.is_virtual
+                || old_f.is_override != new_f.is_override
+                || old_f.initcall_kind != new_f.initcall_kind
+                || old_f.params != new_f.params
+                || old_f.indirect_calls != new_f.indirect_calls
+                || old_f.slot_writes != new_f.slot_writes
+                || old_f.slot_copies != new_f.slot_copies
+                || old_f.param_forwards != new_f.param_forwards
+            {
+                return false;
+            }
+            if extract_callback_relevant_calls(&old_f.direct_calls, &self.name_to_ids)
+                != extract_callback_relevant_calls(&new_f.direct_calls, &self.name_to_ids)
+            {
+                return false;
+            }
+        }
+
+        // Snapshot old direct-call targets so we know whether `entries` reachability changed
+        let mut old_direct_targets: HashSet<(String, String)> = HashSet::new();
+        let mut new_direct_targets: HashSet<(String, String)> = HashSet::new();
+
+        // Precompute transitive headers once for `rel_file`
+        let included_headers = collect_transitive_headers(rel_file, &self.file_includes_resolved);
+        let abs_path_str = normalize_slash(&new_sum.abs_path);
+
+        // 1. Update `func_meta` and `nodes` for this file
+        let mut sorted_sids: Vec<String> = new_fns.keys().cloned().collect();
+        sorted_sids.sort();
+
+        for sid in &sorted_sids {
+            let f = new_fns[sid];
+            self.func_meta.insert(sid.clone(), f.clone());
+
+            let (local_vars, mut stack_bytes, stack_warnings) = compute_func_stack(
+                f,
+                self.arch_bits,
+                self.domain_profile,
+                &self.type_map,
+                &self.const_map,
+            );
+            if let Some(&exact_su) = su_stacks.get(&f.name) {
+                stack_bytes = exact_su;
+            }
+
+            if let Some(node) = self.nodes.get_mut(sid) {
+                let is_isr = node.is_isr || f.is_isr;
+                let layer =
+                    classify_layer(self.domain_profile, &f.rel_file, &f.name, f.is_weak, is_isr);
+                let brief = synthesize_brief(f, layer, self.domain_profile);
+                node.signature = f.signature.clone();
+                node.abs_path = abs_path_str.clone();
+                node.line_start = f.line_start;
+                node.line_end = f.line_end;
+                node.name_line = f.name_line;
+                node.name_col = f.name_col;
+                node.layer = layer;
+                node.is_callback = layer == ArchLayer::Callback;
+                node.is_isr = is_isr;
+                node.has_state_machine = f.has_switch;
+                node.stack_bytes = stack_bytes;
+                node.frame_overhead_bytes = frame_overhead(self.arch_bits, is_isr);
+                node.local_vars = local_vars;
+                node.stack_warnings = stack_warnings;
+                node.reads_globals = f.reads_globals.clone();
+                node.writes_globals = f.writes_globals.clone();
+                node.calls_heap = !f.heap_apis.is_empty();
+                node.heap_apis = f.heap_apis.clone();
+                node.snippet = f.snippet.clone();
+                node.brief = brief;
+            }
+        }
+
+        // 2. Remove existing Direct/WeakHook outgoing edges for functions in this file
+        let mut touched_targets: HashSet<String> = HashSet::new();
+        for sid in &sorted_sids {
+            let mut kept_eids: Vec<String> = Vec::new();
+            let mut removed_eids: Vec<String> = Vec::new();
+            if let Some(out_list) = self.outgoing.get(sid) {
+                for eid in out_list {
+                    if let Some(edge) = self.edges.get(eid) {
+                        if matches!(
+                            edge.relation_type,
+                            EdgeRelationType::Call | EdgeRelationType::WeakHook
+                        ) {
+                            old_direct_targets.insert((sid.clone(), edge.target.clone()));
+                            removed_eids.push(eid.clone());
+                        } else {
+                            kept_eids.push(eid.clone());
+                        }
+                    }
+                }
+            }
+            for eid in removed_eids {
+                if let Some(edge) = self.edges.remove(&eid) {
+                    if let Some(inc_list) = self.incoming.get_mut(&edge.target) {
+                        inc_list.retain(|x| x != &eid);
+                    }
+                    touched_targets.insert(edge.target);
+                }
+            }
+            if kept_eids.is_empty() {
+                self.outgoing.remove(sid);
+            } else {
+                self.outgoing.insert(sid.clone(), kept_eids);
+            }
+        }
+
+        // 3. Re-resolve direct calls for functions in this file and insert updated edges
+        for sid in &sorted_sids {
+            let f = new_fns[sid];
+            let mut seen_edge_keys: HashSet<(String, u8)> = HashSet::new();
+            if let Some(existing) = self.outgoing.get(sid) {
+                for eid in existing {
+                    if let Some(e) = self.edges.get(eid) {
+                        seen_edge_keys.insert((e.target.clone(), edge_relation_code(e.relation_type)));
+                    }
+                }
+            }
+
+            for call in &f.direct_calls {
+                if let Some(callee_id) = self.resolve_callee_with_headers(
+                    &f.rel_file,
+                    &call.callee,
+                    call.qualifier.as_deref(),
+                    &included_headers,
+                ) {
+                    if callee_id == *sid || !self.nodes.contains_key(&callee_id) {
+                        continue;
+                    }
+                    let is_wk = self.weak_ids.contains(&callee_id)
+                        || self
+                            .func_meta
+                            .get(&callee_id)
+                            .map(|cf| cf.is_weak)
+                            .unwrap_or(false);
+                    let rel_type = if is_wk {
+                        EdgeRelationType::WeakHook
+                    } else {
+                        EdgeRelationType::Call
+                    };
+                    if !seen_edge_keys.insert((callee_id.clone(), edge_relation_code(rel_type))) {
+                        continue;
+                    }
+                    let eid = format!("e_fs_{}", self.next_edge_seq);
+                    self.next_edge_seq += 1;
+                    self.outgoing.entry(sid.clone()).or_default().push(eid.clone());
+                    self.incoming
+                        .entry(callee_id.clone())
+                        .or_default()
+                        .push(eid.clone());
+                    new_direct_targets.insert((sid.clone(), callee_id.clone()));
+                    touched_targets.insert(callee_id.clone());
+                    self.edges.insert(
+                        eid.clone(),
+                        ResolvedEdge {
+                            id: eid,
+                            source: sid.clone(),
+                            target: callee_id,
+                            kind: if is_wk {
+                                EdgeKind::WeakOverride
+                            } else {
+                                EdgeKind::Direct
+                            },
+                            relation_type: rel_type,
+                            label: if is_wk {
+                                Some("__weak 回调".to_string())
+                            } else {
+                                None
+                            },
+                            registered_at: None,
+                            call_site_line: Some(call.line),
+                            call_site_file: Some(f.rel_file.clone()),
+                            call_site_expr: Some(call.expr.clone()),
+                            conditions: call.conditions.clone(),
+                        },
+                    );
+                } else if is_boundary_external_api(&call.callee, self.domain_profile) {
+                    let ext_id = format!("ext_api:{}", call.callee);
+                    if !seen_edge_keys.insert((ext_id.clone(), edge_relation_code(EdgeRelationType::Call))) {
+                        continue;
+                    }
+                    if !self.nodes.contains_key(&ext_id) {
+                        self.nodes.insert(
+                            ext_id.clone(),
+                            SymbolNodeDto {
+                                id: ext_id.clone(),
+                                name: call.callee.clone(),
+                                qualified_name: call.callee.clone(),
+                                signature: format!("/* External Boundary */ {}(...)", call.callee),
+                                file: external_boundary_file(self.domain_profile, &call.callee),
+                                abs_path: String::new(),
+                                line_start: 1,
+                                line_end: 1,
+                                name_line: 1,
+                                name_col: 0,
+                                layer: ArchLayer::Hal,
+                                is_external: true,
+                                is_static: false,
+                                is_weak: false,
+                                is_callback: false,
+                                is_isr: false,
+                                has_state_machine: false,
+                                stack_bytes: if self.arch_bits == 64 { 32 } else { 16 },
+                                frame_overhead_bytes: 16,
+                                local_vars: Vec::new(),
+                                stack_warnings: Vec::new(),
+                                reads_globals: Vec::new(),
+                                writes_globals: Vec::new(),
+                                calls_heap: crate::types::is_heap_api(&call.callee),
+                                heap_apis: if crate::types::is_heap_api(&call.callee) {
+                                    vec![call.callee.clone()]
+                                } else {
+                                    Vec::new()
+                                },
+                                snippet: format!("/* External Hardware/OS/Kernel API */\n{};", call.expr),
+                                brief: format!("外部底层边界接口 {}()", call.callee),
+                                candidates: Vec::new(),
+                                unexpanded_incoming_count: 0,
+                                unexpanded_outgoing_count: 0,
+                            },
+                        );
+                    }
+                    let eid = format!("e_fs_{}", self.next_edge_seq);
+                    self.next_edge_seq += 1;
+                    self.outgoing.entry(sid.clone()).or_default().push(eid.clone());
+                    self.incoming
+                        .entry(ext_id.clone())
+                        .or_default()
+                        .push(eid.clone());
+                    new_direct_targets.insert((sid.clone(), ext_id.clone()));
+                    touched_targets.insert(ext_id.clone());
+                    self.edges.insert(
+                        eid.clone(),
+                        ResolvedEdge {
+                            id: eid,
+                            source: sid.clone(),
+                            target: ext_id,
+                            kind: EdgeKind::Direct,
+                            relation_type: EdgeRelationType::Call,
+                            label: None,
+                            registered_at: None,
+                            call_site_line: Some(call.line),
+                            call_site_file: Some(f.rel_file.clone()),
+                            call_site_expr: Some(call.expr.clone()),
+                            conditions: call.conditions.clone(),
+                        },
+                    );
+                }
+            }
+
+            if let Some(eids) = self.outgoing.get_mut(sid) {
+                eids.sort_by_key(|eid| {
+                    self.edges
+                        .get(eid)
+                        .and_then(|e| e.call_site_line)
+                        .unwrap_or(usize::MAX)
+                });
+            }
+            if let Some(node) = self.nodes.get_mut(sid) {
+                node.unexpanded_outgoing_count =
+                    self.outgoing.get(sid).map(|v| v.len()).unwrap_or(0);
+            }
+        }
+
+        // 4. Refresh unexpanded_incoming_count & prune now-orphan `ext_api:*` boundary nodes
+        for tid in touched_targets {
+            let inc_len = self.incoming.get(&tid).map(|v| v.len()).unwrap_or(0);
+            if inc_len == 0 && tid.starts_with("ext_api:") {
+                self.incoming.remove(&tid);
+                self.nodes.remove(&tid);
+            } else if let Some(node) = self.nodes.get_mut(&tid) {
+                node.unexpanded_incoming_count = inc_len;
+            }
+        }
+
+        // 5. Refresh feature entries only if the call-graph topology changed
+        if old_direct_targets != new_direct_targets {
+            self.entries = self.discover_entries(all_summaries);
+        }
+
+        true
+    }
+
+    fn resolve_callee_with_headers(
+        &self,
+        caller_file: &str,
+        callee_name: &str,
+        qualifier: Option<&str>,
+        included_headers: &HashSet<String>,
+    ) -> Option<String> {
+        if qualifier.is_none() {
+            if let Some(local_sid) = self
+                .tu_name_lookup
+                .get(&(caller_file.to_string(), callee_name.to_string()))
+            {
+                return Some(local_sid.clone());
+            }
+        }
+        let candidates = self.name_to_ids.get(callee_name)?;
+        let visible: Vec<&String> = candidates
+            .iter()
+            .filter(|id| {
+                let Some(fm) = self.func_meta.get(*id) else {
+                    return false;
+                };
+                if fm.is_static && fm.rel_file != caller_file {
+                    return false;
+                }
+                if let Some(q) = qualifier {
+                    if let Some(ref cls) = fm.class_name {
+                        if cls != q && !fm.qualified_name.starts_with(q) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .collect();
+
+        if visible.is_empty() {
+            return None;
+        }
+        if visible.len() == 1 {
+            return Some(visible[0].clone());
+        }
+
+        let mut scored: Vec<(&String, i32)> = visible
+            .into_iter()
+            .map(|sid| {
+                let fm = self.func_meta.get(sid).unwrap();
+                let mut score = 0i32;
+
+                if self.active_sources.contains(&fm.rel_file) {
+                    score += 50;
+                }
+                if !fm.is_weak {
+                    score += 40;
+                }
+                let cand_stem = Path::new(&fm.rel_file)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                for inc_h in included_headers.iter() {
+                    if let Some(decls) = self.header_decls.get(inc_h) {
+                        if decls.contains(callee_name) {
+                            score += 60;
+                            break;
+                        }
+                    }
+                    let h_stem = Path::new(inc_h)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if !cand_stem.is_empty() && h_stem == cand_stem {
+                        score += 45;
+                    }
+                }
+                score += (dir_lcp_depth(caller_file, &fm.rel_file) as i32) * 15;
+                (sid, score)
+            })
+            .collect();
+
+        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        scored.first().map(|(id, _)| (*id).clone())
     }
 
     /// Resolve cursor position `(filePath, line1Based, col0Based)` into the most relevant focus symbol
@@ -793,11 +1246,12 @@ impl SymbolGraph {
             if let Ok(sub) = canon.strip_prefix(&self.root_dir) {
                 return normalize_slash(sub);
             }
+            return normalize_slash(&canon);
         }
         if let Ok(sub) = p.strip_prefix(&self.root_dir) {
             return normalize_slash(sub);
         }
-        abs_or_rel.replace('\\', "/")
+        normalize_slash(p)
     }
 
     fn discover_entries(&self, summaries: &HashMap<String, FileSymbolSummary>) -> Vec<FeatureEntryDto> {
@@ -1019,6 +1473,34 @@ pub fn edge_to_dto(e: &ResolvedEdge) -> RelationEdgeDto {
         call_site_expr: e.call_site_expr.clone(),
         conditions: e.conditions.clone(),
     }
+}
+
+fn edge_relation_code(rt: EdgeRelationType) -> u8 {
+    match rt {
+        EdgeRelationType::Call => 0,
+        EdgeRelationType::Bind => 1,
+        EdgeRelationType::InvokeCb => 2,
+        EdgeRelationType::WeakHook => 3,
+        EdgeRelationType::VirtualCall => 4,
+    }
+}
+
+fn extract_callback_relevant_calls<'a>(
+    calls: &'a [AstDirectCall],
+    name_to_ids: &HashMap<String, Vec<String>>,
+) -> Vec<&'a AstDirectCall> {
+    calls
+        .iter()
+        .filter(|c| {
+            is_known_async_primitive(&c.callee)
+                || is_async_trigger_primitive(&c.callee)
+                || c.args.iter().any(|arg| {
+                    let cand = arg.ident.as_deref().or(arg.address_of_ident.as_deref());
+                    cand.map(|ident| ident != c.callee && name_to_ids.contains_key(ident))
+                        .unwrap_or(false)
+                })
+        })
+        .collect()
 }
 
 fn lexical_join_norm(base: &Path, rel: &str) -> String {
