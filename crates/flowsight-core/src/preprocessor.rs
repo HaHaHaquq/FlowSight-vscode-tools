@@ -12,6 +12,7 @@ struct PpFrame {
     parent_active: bool,
     current: BranchState,
     taken_any: bool,
+    strip_directives: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +211,8 @@ pub fn prune_inactive_branches(
     let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
     let mut stack: Vec<PpFrame> = Vec::new();
     let mut pruned_lines = 0usize;
+    let mut paren_depth: i32 = 0;
+    let mut in_block_comment = false;
 
     let is_strict_macro = |ident: &str| -> bool {
         if !strict_project_macros {
@@ -220,6 +223,7 @@ pub fn prune_inactive_branches(
             || up.starts_with("STM32")
             || up.starts_with("GD32")
             || up.starts_with("APM32")
+            || up.starts_with("MH24")
             || up.starts_with("USE_")
             || up.starts_with("ENABLE_")
             || up.starts_with("BOARD_")
@@ -244,12 +248,18 @@ pub fn prune_inactive_branches(
             } else {
                 BranchState::UnknownKeep
             };
+            let strip_dir = !matches!(state, BranchState::UnknownKeep) || paren_depth > 0;
             stack.push(PpFrame {
                 parent_active,
                 current: state,
                 taken_any: matches!(state, BranchState::Active),
+                strip_directives: strip_dir,
             });
-            out_lines.push(raw_line.to_string());
+            out_lines.push(if strip_dir {
+                String::new()
+            } else {
+                raw_line.to_string()
+            });
             continue;
         }
 
@@ -264,12 +274,18 @@ pub fn prune_inactive_branches(
             } else {
                 BranchState::UnknownKeep
             };
+            let strip_dir = !matches!(state, BranchState::UnknownKeep) || paren_depth > 0;
             stack.push(PpFrame {
                 parent_active,
                 current: state,
                 taken_any: matches!(state, BranchState::Active),
+                strip_directives: strip_dir,
             });
-            out_lines.push(raw_line.to_string());
+            out_lines.push(if strip_dir {
+                String::new()
+            } else {
+                raw_line.to_string()
+            });
             continue;
         }
 
@@ -284,16 +300,23 @@ pub fn prune_inactive_branches(
                 Some(false) => BranchState::Inactive,
                 None => BranchState::UnknownKeep,
             };
+            let strip_dir = !matches!(state, BranchState::UnknownKeep) || paren_depth > 0;
             stack.push(PpFrame {
                 parent_active,
                 current: state,
                 taken_any: matches!(state, BranchState::Active),
+                strip_directives: strip_dir,
             });
-            out_lines.push(raw_line.to_string());
+            out_lines.push(if strip_dir {
+                String::new()
+            } else {
+                raw_line.to_string()
+            });
             continue;
         }
 
         if let Some(rest) = strip_pp_directive_expr(trimmed, "elif") {
+            let mut strip_dir = paren_depth > 0;
             if let Some(top) = stack.last_mut() {
                 if !top.parent_active || top.taken_any {
                     top.current = BranchState::Inactive;
@@ -307,12 +330,21 @@ pub fn prune_inactive_branches(
                         None => top.current = BranchState::UnknownKeep,
                     }
                 }
+                if !matches!(top.current, BranchState::UnknownKeep) {
+                    top.strip_directives = true;
+                }
+                strip_dir = top.strip_directives;
             }
-            out_lines.push(raw_line.to_string());
+            out_lines.push(if strip_dir {
+                String::new()
+            } else {
+                raw_line.to_string()
+            });
             continue;
         }
 
         if is_pp_directive(trimmed, "else") {
+            let mut strip_dir = paren_depth > 0;
             if let Some(top) = stack.last_mut() {
                 if !top.parent_active || top.taken_any {
                     top.current = BranchState::Inactive;
@@ -322,14 +354,23 @@ pub fn prune_inactive_branches(
                 } else {
                     top.current = BranchState::UnknownKeep;
                 }
+                strip_dir = top.strip_directives;
             }
-            out_lines.push(raw_line.to_string());
+            out_lines.push(if strip_dir {
+                String::new()
+            } else {
+                raw_line.to_string()
+            });
             continue;
         }
 
         if is_pp_directive(trimmed, "endif") {
-            stack.pop();
-            out_lines.push(raw_line.to_string());
+            let strip_dir = stack.pop().map(|f| f.strip_directives).unwrap_or(false);
+            out_lines.push(if strip_dir {
+                String::new()
+            } else {
+                raw_line.to_string()
+            });
             continue;
         }
 
@@ -339,6 +380,7 @@ pub fn prune_inactive_branches(
             .unwrap_or(true);
 
         if cur_active {
+            update_paren_depth_safe(raw_line, &mut paren_depth, &mut in_block_comment);
             out_lines.push(raw_line.to_string());
         } else {
             pruned_lines += 1;
@@ -467,6 +509,64 @@ fn is_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Update parenthesis depth across active C/C++ lines while ignoring parentheses
+/// inside `/* ... */` block comments, `// ...` line comments, and string/char literals.
+fn update_paren_depth_safe(line: &str, depth: &mut i32, in_block_comment: &mut bool) {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut in_chr = false;
+    while i < b.len() {
+        if *in_block_comment {
+            if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_chr {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'\'' {
+                in_chr = false;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        match b[i] {
+            b'"' => in_str = true,
+            b'\'' => in_chr = true,
+            b'(' => *depth += 1,
+            b')' => *depth = (*depth - 1).max(0),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +605,32 @@ void after_fn(void) {}";
         consts.insert("PAGE_SHIFT".to_string(), 10);
         assert_eq!(eval_const_expr("1U << PAGE_SHIFT", &consts), Some(1024));
         assert_eq!(eval_const_expr("(512 * 2) + 16", &consts), Some(1040));
+    }
+
+    #[test]
+    fn test_inline_ifdef_inside_call_args_and_comment_parens() {
+        let src = "\
+// unbalanced paren in comment ( should be ignored
+void app_init(void) {
+    USBD_Init(&USB_OTG_dev,
+#ifdef USE_USB_OTG_HS
+              USB_OTG_HS_CORE_ID,
+#else
+              USB_OTG_FS_CORE_ID,
+#endif
+              &USR_desc);
+}";
+        let mut defines = HashMap::new();
+        defines.insert("USE_USB_OTG_FS".to_string(), Some("1".to_string()));
+        let res = prune_inactive_branches(src, &defines, true);
+
+        let orig_lines: Vec<&str> = src.split('\n').collect();
+        let pruned_lines: Vec<&str> = res.pruned_source.split('\n').collect();
+        assert_eq!(orig_lines.len(), pruned_lines.len());
+        assert_eq!(pruned_lines[3], "");
+        assert_eq!(pruned_lines[4], "");
+        assert_eq!(pruned_lines[5], "");
+        assert!(pruned_lines[6].contains("USB_OTG_FS_CORE_ID"));
+        assert_eq!(pruned_lines[7], "");
     }
 }

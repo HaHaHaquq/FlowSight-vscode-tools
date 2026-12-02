@@ -6,9 +6,33 @@ use crate::types::{
     TypeFieldSummary, TypeKind,
 };
 use regex::Regex;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
+
+thread_local! {
+    static C_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+    static CPP_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+}
+
+fn parse_with_thread_local_parser(source: &str, is_cpp: bool) -> Option<Tree> {
+    let slot = if is_cpp { &CPP_PARSER } else { &C_PARSER };
+    slot.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            let mut parser = Parser::new();
+            let lang = if is_cpp {
+                tree_sitter_cpp::LANGUAGE.into()
+            } else {
+                tree_sitter_c::LANGUAGE.into()
+            };
+            parser.set_language(&lang).ok()?;
+            *opt = Some(parser);
+        }
+        opt.as_mut()?.parse(source, None)
+    })
+}
 
 pub fn is_cpp_file(rel_file: &str, content: &str) -> bool {
     let low = rel_file.to_ascii_lowercase();
@@ -49,16 +73,21 @@ pub fn parse_file_summary(
     };
     let is_cpp = is_cpp_file(rel_file, raw_content);
 
-    // 1. Collect #include and #define before pruning (on raw content)
+    // 1. Collect #include on raw content, then prune first with project defines so dead `#if 0`
+    //    branches never pollute `all_defines`, and honor `#undef`!
     let includes = extract_includes(raw_content);
-    let (all_defines, mut const_macros) = extract_defines(raw_content, external_consts);
-    let mut merged_defines = project_defines.clone();
-    for (k, v) in &all_defines {
-        merged_defines.entry(k.clone()).or_insert_with(|| v.clone());
-    }
-
-    // 2. Line-preserving preprocessor pruning
-    let prune_res = prune_inactive_branches(raw_content, &merged_defines, strict_macros);
+    let initial_prune = prune_inactive_branches(raw_content, project_defines, strict_macros);
+    let (all_defines, mut const_macros) =
+        extract_defines(&initial_prune.pruned_source, external_consts);
+    let prune_res = if all_defines.is_empty() {
+        initial_prune
+    } else {
+        let mut merged_defines = project_defines.clone();
+        for (k, v) in &all_defines {
+            merged_defines.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        prune_inactive_branches(raw_content, &merged_defines, strict_macros)
+    };
     let source = &prune_res.pruned_source;
 
     // Update consts with any external macros
@@ -66,30 +95,8 @@ pub fn parse_file_summary(
         const_macros.entry(k.clone()).or_insert(*v);
     }
 
-    // 3. Parse AST using tree-sitter-c or tree-sitter-cpp
-    let mut parser = Parser::new();
-    let lang = if is_cpp {
-        tree_sitter_cpp::LANGUAGE.into()
-    } else {
-        tree_sitter_c::LANGUAGE.into()
-    };
-    if parser.set_language(&lang).is_err() {
-        return empty_summary(
-            rel_file,
-            abs_path,
-            mtime_ns,
-            file_size,
-            content_hash,
-            is_cpp,
-            is_header,
-            includes,
-            const_macros,
-            all_defines,
-            prune_res.pruned_lines,
-        );
-    }
-
-    let Some(tree) = parser.parse(source, None) else {
+    // 3. Parse AST using thread-local reusable tree-sitter-c / tree-sitter-cpp Parser
+    let Some(tree) = parse_with_thread_local_parser(source, is_cpp) else {
         return empty_summary(
             rel_file,
             abs_path,
@@ -241,16 +248,23 @@ fn extract_defines(
     content: &str,
     external_consts: &HashMap<String, i64>,
 ) -> (HashMap<String, Option<String>>, HashMap<String, i64>) {
-    static DEF_RE: OnceLock<Regex> = OnceLock::new();
-    let def_re = DEF_RE.get_or_init(|| {
-        Regex::new(r"(?m)^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]+([^\r\n]+))?").unwrap()
+    static DEF_OR_UNDEF_RE: OnceLock<Regex> = OnceLock::new();
+    let re = DEF_OR_UNDEF_RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*#\s*(define|undef)\s+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]+([^\r\n]+))?")
+            .unwrap()
     });
     let mut all_defines = HashMap::new();
     let mut consts = external_consts.clone();
-    for caps in def_re.captures_iter(content) {
-        let name = caps[1].to_string();
+    for caps in re.captures_iter(content) {
+        let kind = &caps[1];
+        let name = caps[2].to_string();
+        if kind == "undef" {
+            all_defines.remove(&name);
+            consts.remove(&name);
+            continue;
+        }
         let val_opt = caps
-            .get(2)
+            .get(3)
             .map(|m| {
                 m.as_str()
                     .split("//")
@@ -268,7 +282,7 @@ fn extract_defines(
                 consts.insert(name.clone(), num);
             }
         }
-        all_defines.entry(name).or_insert(val_opt);
+        all_defines.insert(name, val_opt);
     }
     (all_defines, consts)
 }

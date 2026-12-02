@@ -401,7 +401,8 @@ pub fn infer_include_dirs_from_sources(
                         PathBuf::from(prefix)
                     };
                     if inc_root.is_dir() {
-                        *dir_scores.entry(inc_root).or_insert(0) += 1;
+                        let canon = fs::canonicalize(&inc_root).unwrap_or(inc_root);
+                        *dir_scores.entry(canon).or_insert(0) += 1;
                     }
                 }
             }
