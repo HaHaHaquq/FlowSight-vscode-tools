@@ -16,6 +16,7 @@ import {
   Lock,
   PanelBottom,
   PanelRight,
+  ScanSearch,
   Unlock,
 } from "lucide-react";
 import { HostStatePayload, LspHintItem, SymbolNodeDto } from "../../types";
@@ -29,11 +30,13 @@ const edgeTypes = { relationEdge: RelationEdge };
 interface Props {
   state: HostStatePayload;
   lspHints: LspHintItem[];
+  onOpenXRay?: (symbolId: string) => void;
 }
 
 function layoutButterfly(
   state: HostStatePayload,
-  showStack: boolean
+  showStack: boolean,
+  onOpenXRay?: (symbolId: string) => void
 ): { nodes: Node<ButterflyNodeData>[]; edges: Edge<RelationEdgeCustomData>[] } {
   const slice = state.butterfly;
   if (!slice) return { nodes: [], edges: [] };
@@ -81,6 +84,7 @@ function layoutButterfly(
         symbol: sym,
         role,
         showStack,
+        onOpenXRay,
         onExpandDirection: (dir) => postToHost({ type: "EXPAND_DIRECTION", direction: dir }),
         onSwitchCandidate: (id) => postToHost({ type: "FOCUS_SYMBOL", symbolId: id }),
       },
@@ -106,13 +110,13 @@ function layoutButterfly(
   return { nodes, edges };
 }
 
-export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
+export const LiveButterflyView: React.FC<Props> = ({ state, lspHints, onOpenXRay }) => {
   const [showStack, setShowStack] = useState(true);
   const [selectedEdgeInfo, setSelectedEdgeInfo] = useState<string | null>(null);
 
   const { nodes, edges } = useMemo(
-    () => layoutButterfly(state, showStack),
-    [state, showStack]
+    () => layoutButterfly(state, showStack, onOpenXRay),
+    [state, showStack, onOpenXRay]
   );
 
   const slice = state.butterfly;
@@ -212,6 +216,16 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
               </>
             )}
           </button>
+          {slice && onOpenXRay && !slice.center.isExternal && (
+            <button
+              type="button"
+              onClick={() => onOpenXRay(slice.center.id)}
+              className="flex items-center gap-1 rounded border border-sky-400/50 bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
+              title="对当前焦点函数打开独立逻辑透视（FSM 状态流转图 / 执行步骤流 / 核心变量）"
+            >
+              <ScanSearch className="h-3.5 w-3.5" /> 逻辑透视
+            </button>
+          )}
           <button
             type="button"
             onClick={() => postToHost({ type: "SET_UI_MODE", mode: "STUDIO" })}

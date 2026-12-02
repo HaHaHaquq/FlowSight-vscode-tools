@@ -1,6 +1,6 @@
 import React from "react";
 import { Handle, Position } from "@xyflow/react";
-import { Code2, Cpu, Layers, Plus, Zap, AlertTriangle } from "lucide-react";
+import { Code2, Cpu, Layers, Plus, ScanSearch, Zap, AlertTriangle } from "lucide-react";
 import { ArchLayer, SymbolNodeDto } from "../../types";
 
 export interface ButterflyNodeData extends Record<string, unknown> {
@@ -11,6 +11,7 @@ export interface ButterflyNodeData extends Record<string, unknown> {
   isRecursion?: boolean;
   snippetExpanded?: boolean;
   onToggleSnippet?: (id: string) => void;
+  onOpenXRay?: (id: string) => void;
   onExpandDirection?: (dir: "UPSTREAM" | "DOWNSTREAM") => void;
   onSwitchCandidate?: (id: string) => void;
   onChangeLayer?: (id: string, layer: ArchLayer) => void;
@@ -91,6 +92,19 @@ export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boole
         </span>
 
         <div className="flex items-center gap-1 shrink-0">
+          {!symbol.isExternal && data.onOpenXRay && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                data.onOpenXRay?.(symbol.id);
+              }}
+              className="nodrag inline-flex items-center gap-0.5 rounded border border-sky-400/35 bg-sky-500/12 px-1 py-0.5 text-[9px] font-medium text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+              title="函数逻辑透视（状态流转图 / 逻辑骨架 / 核心变量）"
+            >
+              <ScanSearch className="h-2.5 w-2.5" /> 透视
+            </button>
+          )}
           {symbol.snippet && data.onToggleSnippet && (
             <button
               type="button"

@@ -730,3 +730,111 @@ pub fn is_os_kernel_api(name: &str) -> bool {
         || low.starts_with("k_msgq_")
         || low.starts_with("usb_osal_")
 }
+
+// =========================
+// Function X-Ray (Standalone Function Logic Perspective)
+// =========================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XRayGuardDto {
+    pub cond: String,
+    pub exit: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XRayStepDto {
+    pub id: String,
+    /// "step" | "loop" | "loop_item" | "branch" | "exit" | "label_group"
+    pub kind: String,
+    pub title: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub loop_cond: Option<String>,
+    pub brief: String,
+    pub vars_read: Vec<String>,
+    pub vars_write: Vec<String>,
+    pub calls: Vec<String>,
+    pub guards: Vec<XRayGuardDto>,
+    pub comments: Vec<String>,
+    pub ok_exit: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XRayFsmTransitionDto {
+    pub from: String,
+    pub to: String,
+    pub cond: String,
+    pub via_label: Option<String>,
+    /// "normal" | "warn" | "err" | "ok"
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XRayFsmStateDto {
+    pub name: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub summary: String,
+    pub vars_read: Vec<String>,
+    pub vars_write: Vec<String>,
+    pub calls: Vec<String>,
+    pub comments: Vec<String>,
+    pub transitions: Vec<XRayFsmTransitionDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XRayFsmDto {
+    pub state_var: String,
+    pub states: Vec<XRayFsmStateDto>,
+    pub transitions: Vec<XRayFsmTransitionDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XRayVarDto {
+    pub name: String,
+    pub role: String,
+    pub reads: usize,
+    pub writes: usize,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XRayExitDto {
+    /// "ok" | "err" | "warn" | "goto_label"
+    pub kind: String,
+    pub label: String,
+    pub expr: String,
+    pub line: usize,
+    pub cond: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FunctionXRayResponse {
+    pub symbol_id: String,
+    pub name: String,
+    pub signature: String,
+    pub file: String,
+    pub abs_path: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub line_count: usize,
+    /// "FSM" | "LOOP_DISPATCH" | "GUARD_PIPELINE" | "STEP_FLOW"
+    pub pattern: String,
+    pub pattern_label: String,
+    pub summary: String,
+    pub badges: Vec<String>,
+    pub pre_gates: Vec<XRayStepDto>,
+    pub fsm: Option<XRayFsmDto>,
+    pub steps: Vec<XRayStepDto>,
+    pub core_vars: Vec<XRayVarDto>,
+    pub exits: Vec<XRayExitDto>,
+}

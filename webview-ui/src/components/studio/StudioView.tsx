@@ -18,6 +18,7 @@ import {
   Layers,
   Network,
   RotateCcw,
+  ScanSearch,
   Wrench,
   Zap,
 } from "lucide-react";
@@ -52,7 +53,10 @@ const LAYER_LABELS: Record<DomainProfile, Record<ArchLayer, string>> = {
   },
 };
 
-export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => {
+export const StudioView: React.FC<{
+  state: HostStatePayload;
+  onOpenXRay?: (symbolId: string) => void;
+}> = ({ state, onOpenXRay }) => {
   const [tab, setTab] = useState<StudioTab>("SWIMLANE");
   const [heatmap, setHeatmap] = useState(true);
   const [expandedSnippets, setExpandedSnippets] = useState<Record<string, boolean>>({});
@@ -113,6 +117,7 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
           snippetExpanded: Boolean(expandedSnippets[n.id]),
           onToggleSnippet: (id) =>
             setExpandedSnippets((prev) => ({ ...prev, [id]: !prev[id] })),
+          onOpenXRay,
           onChangeLayer: (id, layer) =>
             postToHost({ type: "SET_LAYER_OVERRIDE", nodeId: id, layer }),
         },
@@ -242,6 +247,17 @@ export const StudioView: React.FC<{ state: HostStatePayload }> = ({ state }) => 
           >
             <Flame className="h-3 w-3" /> 热力图
           </button>
+
+          {onOpenXRay && (
+            <button
+              type="button"
+              onClick={() => onOpenXRay(chain.rootSymbolId)}
+              className="flex items-center gap-1 rounded border border-sky-400/50 bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
+              title="对入口函数打开独立逻辑透视（状态流转图 / 逻辑骨架 / 核心变量）"
+            >
+              <ScanSearch className="h-3 w-3" /> 逻辑透视
+            </button>
+          )}
 
           <button
             type="button"

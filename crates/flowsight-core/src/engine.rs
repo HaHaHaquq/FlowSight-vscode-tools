@@ -2,13 +2,15 @@ use crate::ast_parser::parse_file_summary;
 use crate::cache_store::{
     blake3_bytes, default_cache_dir, file_mtime_and_size, hash_defines, load_cache, save_cache,
 };
+use crate::function_xray::analyze_function_xray;
 use crate::project_db::{discover_project_model, normalize_slash, read_text_auto, synthesize_compile_commands};
 use crate::stack_porting::{build_feature_chain, generate_porting_bundle, parse_su_text, scan_su_stack_usage_files};
 use crate::symbol_graph::SymbolGraph;
 use crate::types::{
     ArchLayer, ButterflySliceResponse, CodeLensItemDto, CursorResolveResponse, FeatureChainResponse,
-    FeatureEntryDto, FileSymbolSummary, IndexProgressPayload, IndexReadyPayload,
-    PortingBundleResponse, SymbolNodeDto, WorkspaceInitSummary, WorkspaceProjectModel,
+    FeatureEntryDto, FileSymbolSummary, FunctionXRayResponse, IndexProgressPayload,
+    IndexReadyPayload, PortingBundleResponse, SymbolNodeDto, WorkspaceInitSummary,
+    WorkspaceProjectModel,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -507,6 +509,36 @@ impl WorkspaceEngine {
             .collect();
         hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
         hits.into_iter().take(limit).map(|(n, _)| n.clone()).collect()
+    }
+
+    pub fn get_function_xray(&self, symbol_id: &str) -> Result<FunctionXRayResponse, String> {
+        let node = self
+            .graph
+            .nodes
+            .get(symbol_id)
+            .ok_or_else(|| format!("未找到符号: {}", symbol_id))?;
+        if node.is_external || node.abs_path.is_empty() {
+            return Err(format!("符号 {}() 为外部声明或无本地源码，无法进行逻辑透视", node.name));
+        }
+        let active_defines: Vec<(String, Option<String>)> = self
+            .model
+            .active_target()
+            .map(|t| t.defines.clone())
+            .unwrap_or_default();
+        let defines_map: HashMap<String, Option<String>> = active_defines.into_iter().collect();
+        let strict_macros = !defines_map.is_empty();
+
+        analyze_function_xray(
+            &node.id,
+            &node.name,
+            &node.signature,
+            &node.file,
+            Path::new(&node.abs_path),
+            node.line_start,
+            node.line_end,
+            &defines_map,
+            strict_macros,
+        )
     }
 }
 

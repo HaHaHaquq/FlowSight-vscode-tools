@@ -2,6 +2,7 @@ pub mod ast_parser;
 pub mod cache_store;
 pub mod callback_solver;
 pub mod engine;
+pub mod function_xray;
 pub mod preprocessor;
 pub mod project_db;
 pub mod stack_porting;

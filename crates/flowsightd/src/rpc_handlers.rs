@@ -310,6 +310,21 @@ pub fn handle_request(
                 Err(e) => transport.send_error(id, -32001, &e),
             }
         }
+        "studio/getFunctionXRay" => {
+            let Some(symbol_id) = params.get("symbolId").and_then(|v| v.as_str()) else {
+                transport.send_error(id, -32602, "Missing symbolId");
+                return;
+            };
+            let guard = state.lock().unwrap();
+            let Some(engine) = guard.engine.as_ref() else {
+                transport.send_error(id, -32000, "Workspace not initialized");
+                return;
+            };
+            match engine.get_function_xray(symbol_id) {
+                Ok(xray) => transport.send_response(id, serde_json::to_value(xray).unwrap_or(Value::Null)),
+                Err(e) => transport.send_error(id, -32001, &e),
+            }
+        }
         "codelens/getFileSummary" => {
             let Some(file_path) = params.get("filePath").and_then(|v| v.as_str()) else {
                 transport.send_error(id, -32602, "Missing filePath");
