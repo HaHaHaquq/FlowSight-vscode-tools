@@ -251,8 +251,13 @@ impl WorkspaceEngine {
             {
                 break;
             }
-            for (_, abs, text, _, _, _) in to_parse_sources.iter().chain(to_parse_headers.iter()) {
-                let (incs, _) = extract_active_includes(text, &bfs_defines, strict_macros, false);
+            for (rel, abs, text, _, _, _) in to_parse_sources.iter().chain(to_parse_headers.iter()) {
+                let scan_defs = if is_header_path(rel) && is_config_header_name(rel) {
+                    &defines_map
+                } else {
+                    &bfs_defines
+                };
+                let (incs, _) = extract_active_includes(text, scan_defs, strict_macros, false);
                 for inc in incs {
                     if discovered_headers >= MAX_CLOSURE_HEADERS {
                         break;
@@ -310,6 +315,11 @@ impl WorkspaceEngine {
                     to_parse_headers
                         .par_iter()
                         .map(|(rel, abs, text, mt, sz, ch)| {
+                            let hdr_defs = if is_config_header_name(rel) {
+                                &defines_map
+                            } else {
+                                &bfs_defines
+                            };
                             parse_file_summary(
                                 rel,
                                 abs,
@@ -317,7 +327,7 @@ impl WorkspaceEngine {
                                 *mt,
                                 *sz,
                                 *ch,
-                                &bfs_defines,
+                                hdr_defs,
                                 strict_macros,
                                 &empty_consts,
                                 &empty_vars,
@@ -329,6 +339,11 @@ impl WorkspaceEngine {
                 to_parse_headers
                     .iter()
                     .map(|(rel, abs, text, mt, sz, ch)| {
+                        let hdr_defs = if is_config_header_name(rel) {
+                            &defines_map
+                        } else {
+                            &bfs_defines
+                        };
                         parse_file_summary(
                             rel,
                             abs,
@@ -336,7 +351,7 @@ impl WorkspaceEngine {
                             *mt,
                             *sz,
                             *ch,
-                            &bfs_defines,
+                            hdr_defs,
                             strict_macros,
                             &empty_consts,
                             &empty_vars,
@@ -548,8 +563,9 @@ impl WorkspaceEngine {
             active_defines.iter().cloned().collect();
         let strict_macros = !effective_defines.is_empty();
         // Keep `*conf*`/`*cfg*` header defines consistent with cold-start BFS
+        // (skip `rel` itself so a config header never self-prunes `#ifndef` defaults/guards).
         for (h_rel, h_sum) in &self.summaries {
-            if is_header_path(h_rel) && is_config_header_name(h_rel) {
+            if h_rel != &rel && is_header_path(h_rel) && is_config_header_name(h_rel) {
                 merge_non_guard_defines(&mut effective_defines, &h_sum.all_defines);
             }
         }
@@ -1529,6 +1545,102 @@ int main(void) {
         assert!(
             engine1.graph.edges.values().any(|e| e.source == main_node.id && e.target == fs_node.id),
             "did_change_file must retain config-header macro USE_USB_OTG_FS"
+        );
+    }
+
+    #[test]
+    fn test_config_header_ifndef_default_and_custom_guard_not_self_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("inc")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        let cfg_h = root.join("inc/freertos_config.h");
+        fs::write(
+            &cfg_h,
+            r#"#ifndef FREERTOS_CONFIG_H_INCLUDED
+#define FREERTOS_CONFIG_H_INCLUDED
+#ifndef MY_CFG_VAL
+#define MY_CFG_VAL 1
+#endif
+#define configTOTAL_HEAP_SIZE 10240
+#define TEMP_OPT 1
+#endif
+"#,
+        )
+        .unwrap();
+        let app_c = root.join("src/app.c");
+        fs::write(
+            &app_c,
+            r#"#include "freertos_config.h"
+int main(void) { return configTOTAL_HEAP_SIZE; }
+"#,
+        )
+        .unwrap();
+
+        let cdb = serde_json::json!([{
+            "directory": root.to_string_lossy(),
+            "file": app_c.to_string_lossy(),
+            "arguments": ["arm-none-eabi-gcc", "-DMH2420", "-Iinc", "-c", "src/app.c"]
+        }]);
+        fs::write(root.join("compile_commands.json"), cdb.to_string()).unwrap();
+
+        let storage = dir.path().join("storage");
+        // 1. Cold start: config header must NOT self-prune its own `#ifndef` default or `*_INCLUDED` guard
+        let (model1, cache1, _) = WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
+        let (mut engine1, _) = WorkspaceEngine::build_from_model(model1, cache1, |_| {});
+        let cfg_sum = engine1
+            .summaries
+            .get("inc/freertos_config.h")
+            .expect("inc/freertos_config.h must be indexed");
+        assert!(
+            cfg_sum.all_defines.iter().any(|(k, _)| k == "MY_CFG_VAL"),
+            "Cold start must not self-prune `#ifndef MY_CFG_VAL` in config header"
+        );
+        assert!(
+            cfg_sum.all_defines.iter().any(|(k, _)| k == "configTOTAL_HEAP_SIZE"),
+            "Cold start must not self-prune body inside `#ifndef *_INCLUDED` guard"
+        );
+
+        // 2. Warm start from cache: defines remain intact
+        let (model2, cache2, _) = WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
+        let (engine2, ready2) = WorkspaceEngine::build_from_model(model2, cache2, |_| {});
+        assert_eq!(ready2.cache_hit_count, ready2.total_files);
+        let cfg_warm = engine2
+            .summaries
+            .get("inc/freertos_config.h")
+            .expect("warm config summary");
+        assert!(cfg_warm.all_defines.iter().any(|(k, _)| k == "MY_CFG_VAL"));
+        assert!(cfg_warm.all_defines.iter().any(|(k, _)| k == "configTOTAL_HEAP_SIZE"));
+
+        // 3. Editing config header itself must neither self-prune `MY_CFG_VAL` nor keep removed `TEMP_OPT`
+        fs::write(
+            &cfg_h,
+            r#"#ifndef FREERTOS_CONFIG_H_INCLUDED
+#define FREERTOS_CONFIG_H_INCLUDED
+#ifndef MY_CFG_VAL
+#define MY_CFG_VAL 2
+#endif
+#define configTOTAL_HEAP_SIZE 20480
+#endif
+"#,
+        )
+        .unwrap();
+        engine1.did_change_file("inc/freertos_config.h", None).unwrap();
+        let cfg_edited = engine1
+            .summaries
+            .get("inc/freertos_config.h")
+            .expect("edited config summary");
+        assert!(
+            cfg_edited
+                .all_defines
+                .iter()
+                .any(|(k, v)| k == "MY_CFG_VAL" && v.as_deref() == Some("2")),
+            "Editing config header must retain updated `#ifndef MY_CFG_VAL`"
+        );
+        assert!(
+            !cfg_edited.all_defines.iter().any(|(k, _)| k == "TEMP_OPT"),
+            "Editing config header must drop removed TEMP_OPT"
         );
     }
 }

@@ -347,7 +347,7 @@ pub fn prune_inactive_branches(
         }
 
         if let Some(rest) = strip_pp_directive_expr(trimmed, "elif") {
-            let mut strip = paren_depth > 0;
+            let mut strip = false;
             if let Some(top) = stack.last_mut() {
                 if !top.parent_active || top.taken_any {
                     top.current = BranchState::Inactive;
@@ -364,9 +364,6 @@ pub fn prune_inactive_branches(
                         }
                         None => top.current = BranchState::UnknownKeep,
                     }
-                }
-                if paren_depth > 0 || !matches!(top.current, BranchState::UnknownKeep) {
-                    top.strip_directives = true;
                 }
                 strip = top.strip_directives;
             }
@@ -762,5 +759,22 @@ void foo(void) {
         assert!(!res.pruned_source.contains("#elif UNKNOWN_IN_PARENS"));
         assert!(res.pruned_source.contains("1"));
         assert!(!res.pruned_source.contains("\n        2\n"));
+    }
+
+    #[test]
+    fn test_unknown_if_followed_by_known_elif_keeps_balanced_directives() {
+        let src = "\
+#if UNKNOWN_A
+int a = 1;
+#elif 1
+int a = 2;
+#endif
+int after = 3;";
+        let defines = HashMap::new();
+        let res = prune_inactive_branches(src, &defines, false);
+        assert!(res.pruned_source.contains("#if UNKNOWN_A"));
+        assert!(res.pruned_source.contains("#elif 1"));
+        assert!(res.pruned_source.contains("#endif"));
+        assert!(res.pruned_source.contains("int after = 3;"));
     }
 }
