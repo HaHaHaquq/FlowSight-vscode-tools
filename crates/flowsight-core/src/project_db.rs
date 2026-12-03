@@ -634,7 +634,12 @@ fn parse_compile_commands_json(
 
         if let Some(fstr) = item.get("file").and_then(|v| v.as_str()) {
             if let Some(p) = resolve_existing_path(&base_dir, fstr) {
-                if seen_src.insert(p.clone()) {
+                let is_c_cpp = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(is_source_ext)
+                    .unwrap_or(false);
+                if is_c_cpp && seen_src.insert(p.clone()) {
                     sources.push(p);
                 }
             }
@@ -1977,5 +1982,23 @@ mod tests {
         let t = model.active_target().unwrap();
         let custom_inc_canon = fs::canonicalize(root.join("custom_inc")).unwrap();
         assert!(t.include_dirs.contains(&custom_inc_canon));
+    }
+
+    #[test]
+    fn test_empty_or_stale_compile_commands_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(
+            root.join("compile_commands.json"),
+            r#"[{"directory": "/nonexistent", "file": "does_not_exist.c", "command": "gcc -c does_not_exist.c"}]"#,
+        )
+        .unwrap();
+
+        let model = discover_project_model(root);
+        assert_eq!(model.source_kind, ProjectSourceKind::IncludeInferred);
+        let t = model.active_target().unwrap();
+        assert_eq!(t.sources.len(), 1);
     }
 }

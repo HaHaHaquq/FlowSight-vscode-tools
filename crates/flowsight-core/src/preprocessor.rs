@@ -250,6 +250,21 @@ pub fn prune_inactive_branches(
             .map(|f| f.parent_active && !matches!(f.current, BranchState::Inactive))
             .unwrap_or(true);
 
+        // Ignore pseudo-directives inside multi-line `/* ... */` block comments!
+        if in_block_comment {
+            if parent_active {
+                update_paren_depth_safe(raw_line, &mut paren_depth, &mut in_block_comment);
+                out_lines.push(raw_line.to_string());
+            } else {
+                // Still advance block-comment close marker `*/` even inside inactive branch
+                let mut dummy_depth = paren_depth;
+                update_paren_depth_safe(raw_line, &mut dummy_depth, &mut in_block_comment);
+                pruned_lines += 1;
+                out_lines.push(String::new());
+            }
+            continue;
+        }
+
         if let Some(rest) = strip_pp_directive(trimmed, "ifdef") {
             let ident = strip_inline_comment(rest).trim();
             let state = if !parent_active {
@@ -332,7 +347,7 @@ pub fn prune_inactive_branches(
         }
 
         if let Some(rest) = strip_pp_directive_expr(trimmed, "elif") {
-            let mut strip = false;
+            let mut strip = paren_depth > 0;
             if let Some(top) = stack.last_mut() {
                 if !top.parent_active || top.taken_any {
                     top.current = BranchState::Inactive;
@@ -343,8 +358,15 @@ pub fn prune_inactive_branches(
                             top.taken_any = true;
                         }
                         Some(false) => top.current = BranchState::Inactive,
+                        None if paren_depth > 0 => {
+                            top.current = BranchState::Active;
+                            top.taken_any = true;
+                        }
                         None => top.current = BranchState::UnknownKeep,
                     }
+                }
+                if paren_depth > 0 || !matches!(top.current, BranchState::UnknownKeep) {
+                    top.strip_directives = true;
                 }
                 strip = top.strip_directives;
             }
@@ -712,5 +734,33 @@ typedef struct { int reg; } mh_reg_t;
         assert!(res.pruned_source.contains("mh2030b_regs.h"));
         assert!(!res.pruned_source.contains("mh2020_regs.h"));
         assert!(!res.pruned_source.contains("dead_after_undef.h"));
+    }
+
+    #[test]
+    fn test_block_comment_pseudo_directives_and_elif_in_parens() {
+        let src = "\
+/*
+#ifdef FAKE_IN_COMMENT
+#else
+*/
+void foo(void) {
+    call_fn(
+#if 0
+        0
+#elif UNKNOWN_IN_PARENS
+        1
+#else
+        2
+#endif
+    );
+}";
+        let defines = HashMap::new();
+        let res = prune_inactive_branches(src, &defines, false);
+        let lines: Vec<&str> = res.pruned_source.split('\n').collect();
+        assert_eq!(lines.len(), src.split('\n').collect::<Vec<_>>().len());
+        assert!(res.pruned_source.contains("void foo(void)"));
+        assert!(!res.pruned_source.contains("#elif UNKNOWN_IN_PARENS"));
+        assert!(res.pruned_source.contains("1"));
+        assert!(!res.pruned_source.contains("\n        2\n"));
     }
 }
