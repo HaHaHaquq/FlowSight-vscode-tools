@@ -3,9 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const CACHE_FORMAT_VERSION: u32 = 1;
+const CACHE_FORMAT_VERSION: u32 = 2;
+const CACHE_FILENAME: &str = "index_v2.bin";
+const CACHE_TMP_FILENAME: &str = "index_v2.bin.tmp";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceCacheBlob {
@@ -63,7 +67,7 @@ pub fn hash_defines(defines: &[(String, Option<String>)]) -> [u8; 32] {
 }
 
 pub fn load_cache(cache_dir: &Path, expected_defines_hash: [u8; 32]) -> HashMap<String, FileSymbolSummary> {
-    let cache_file = cache_dir.join("index_v1.bin");
+    let cache_file = cache_dir.join(CACHE_FILENAME);
     let Ok(bytes) = fs::read(&cache_file) else {
         return HashMap::new();
     };
@@ -81,20 +85,259 @@ pub fn save_cache(
     defines_hash: [u8; 32],
     files: &HashMap<String, FileSymbolSummary>,
 ) -> Result<(), String> {
+    save_cache_merged(cache_dir, defines_hash, files)
+}
+
+/// Merge `updated_files` into any existing on-disk cache with matching `defines_hash`,
+/// preserving entries parsed under sibling Targets that share the same preprocessor defines.
+pub fn save_cache_merged(
+    cache_dir: &Path,
+    defines_hash: [u8; 32],
+    updated_files: &HashMap<String, FileSymbolSummary>,
+) -> Result<(), String> {
+    fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {}", e))?;
+    let mut merged = load_cache(cache_dir, defines_hash);
+    for (k, v) in updated_files {
+        merged.insert(k.clone(), v.clone());
+    }
+    write_cache_blob(cache_dir, defines_hash, merged)
+}
+
+fn write_cache_blob(
+    cache_dir: &Path,
+    defines_hash: [u8; 32],
+    files: HashMap<String, FileSymbolSummary>,
+) -> Result<(), String> {
     fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {}", e))?;
     let blob = WorkspaceCacheBlob {
         version: CACHE_FORMAT_VERSION,
         defines_hash,
-        files: files.clone(),
+        files,
     };
     let encoded =
         bincode::serialize(&blob).map_err(|e| format!("Failed to serialize cache: {}", e))?;
-    let cache_file = cache_dir.join("index_v1.bin");
-    let tmp_file = cache_dir.join("index_v1.bin.tmp");
+    let cache_file = cache_dir.join(CACHE_FILENAME);
+    let tmp_file = cache_dir.join(CACHE_TMP_FILENAME);
     fs::write(&tmp_file, encoded).map_err(|e| format!("Failed to write tmp cache: {}", e))?;
     fs::rename(&tmp_file, &cache_file)
         .map_err(|e| format!("Failed to commit cache file: {}", e))?;
     Ok(())
+}
+
+struct PendingCacheState {
+    cache_dir: Option<PathBuf>,
+    defines_hash: [u8; 32],
+    dirty_files: HashMap<String, FileSymbolSummary>,
+    deadline: Option<Instant>,
+    flush_now: bool,
+    in_flight: bool,
+    flush_generation: u64,
+    completed_generation: u64,
+    shutdown: bool,
+}
+
+/// Debounced background cache persistence worker so `did_change_file` never blocks
+/// editor responses on full-map cloning, bincode serialization, or disk I/O.
+pub struct AsyncCacheWriter {
+    inner: Arc<(Mutex<PendingCacheState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    debounce: Duration,
+}
+
+impl AsyncCacheWriter {
+    pub fn new(debounce: Duration) -> Self {
+        let inner = Arc::new((
+            Mutex::new(PendingCacheState {
+                cache_dir: None,
+                defines_hash: [0u8; 32],
+                dirty_files: HashMap::new(),
+                deadline: None,
+                flush_now: false,
+                in_flight: false,
+                flush_generation: 0,
+                completed_generation: 0,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let bg = inner.clone();
+        let worker = thread::Builder::new()
+            .name("flowsight-cache-writer".to_string())
+            .spawn(move || Self::worker_loop(bg))
+            .ok();
+
+        Self {
+            inner,
+            worker,
+            debounce,
+        }
+    }
+
+    pub fn schedule_dirty(
+        &self,
+        cache_dir: &Path,
+        defines_hash: [u8; 32],
+        rel: String,
+        summary: FileSymbolSummary,
+    ) {
+        if self.worker.is_none() {
+            let mut single = HashMap::with_capacity(1);
+            single.insert(rel, summary);
+            let _ = save_cache_merged(cache_dir, defines_hash, &single);
+            return;
+        }
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            if st.cache_dir.as_deref() != Some(cache_dir) || st.defines_hash != defines_hash {
+                st.cache_dir = Some(cache_dir.to_path_buf());
+                st.defines_hash = defines_hash;
+                st.dirty_files.clear();
+            }
+            st.dirty_files.insert(rel, summary);
+            st.deadline = Some(Instant::now() + self.debounce);
+            cvar.notify_one();
+        }
+    }
+
+    pub fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return;
+        };
+        if !st.in_flight && st.dirty_files.is_empty() && st.completed_generation >= st.flush_generation {
+            return;
+        }
+        st.flush_generation += 1;
+        let target_gen = st.flush_generation;
+        st.flush_now = true;
+        cvar.notify_all();
+        while (st.in_flight || !st.dirty_files.is_empty() || st.completed_generation < target_gen)
+            && !st.shutdown
+        {
+            match cvar.wait_timeout(st, Duration::from_secs(5)) {
+                Ok((guard, timeout_res)) => {
+                    st = guard;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn worker_loop(inner: Arc<(Mutex<PendingCacheState>, Condvar)>) {
+        let (lock, cvar) = &*inner;
+        loop {
+            let job = {
+                let Ok(mut st) = lock.lock() else {
+                    return;
+                };
+                loop {
+                    if st.shutdown {
+                        if !st.dirty_files.is_empty() {
+                            st.in_flight = true;
+                            break Some((
+                                st.cache_dir.clone(),
+                                st.defines_hash,
+                                std::mem::take(&mut st.dirty_files),
+                                st.flush_generation,
+                                true,
+                            ));
+                        }
+                        st.completed_generation = st.flush_generation;
+                        cvar.notify_all();
+                        return;
+                    }
+                    if st.dirty_files.is_empty() {
+                        if st.flush_now {
+                            st.flush_now = false;
+                            st.completed_generation = st.flush_generation;
+                            cvar.notify_all();
+                        }
+                        st = match cvar.wait(st) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        continue;
+                    }
+                    if st.flush_now {
+                        st.flush_now = false;
+                        st.deadline = None;
+                        st.in_flight = true;
+                        break Some((
+                            st.cache_dir.clone(),
+                            st.defines_hash,
+                            std::mem::take(&mut st.dirty_files),
+                            st.flush_generation,
+                            false,
+                        ));
+                    }
+                    if let Some(dl) = st.deadline {
+                        let now = Instant::now();
+                        if now >= dl {
+                            st.deadline = None;
+                            st.in_flight = true;
+                            break Some((
+                                st.cache_dir.clone(),
+                                st.defines_hash,
+                                std::mem::take(&mut st.dirty_files),
+                                st.flush_generation,
+                                false,
+                            ));
+                        }
+                        let wait_dur = dl.saturating_duration_since(now);
+                        st = match cvar.wait_timeout(st, wait_dur) {
+                            Ok((g, _)) => g,
+                            Err(_) => return,
+                        };
+                    } else {
+                        st = match cvar.wait(st) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                }
+            };
+
+            if let Some((Some(dir), def_hash, dirty, gen, exiting)) = job {
+                let _ = save_cache_merged(&dir, def_hash, &dirty);
+                if let Ok(mut st) = lock.lock() {
+                    st.in_flight = false;
+                    if st.completed_generation < gen {
+                        st.completed_generation = gen;
+                    }
+                    cvar.notify_all();
+                }
+                if exiting {
+                    return;
+                }
+            } else if let Ok(mut st) = lock.lock() {
+                st.in_flight = false;
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+impl Drop for AsyncCacheWriter {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.inner;
+            if let Ok(mut st) = lock.lock() {
+                st.shutdown = true;
+                st.flush_now = true;
+                cvar.notify_all();
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[cfg(test)]

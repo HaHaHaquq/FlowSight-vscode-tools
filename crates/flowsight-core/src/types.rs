@@ -160,7 +160,7 @@ impl SlotKey {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstParam {
     pub index: usize,
     pub name: String,
@@ -169,7 +169,7 @@ pub struct AstParam {
     pub is_fn_ptr: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstLocalDecl {
     pub name: String,
     pub type_str: String,
@@ -179,7 +179,7 @@ pub struct AstLocalDecl {
     pub array_dims: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstCallArg {
     pub index: usize,
     pub raw_text: String,
@@ -187,7 +187,7 @@ pub struct AstCallArg {
     pub address_of_ident: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstDirectCall {
     pub callee: String,
     pub qualifier: Option<String>,
@@ -198,7 +198,7 @@ pub struct AstDirectCall {
     pub conditions: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstIndirectCall {
     pub receiver: String,
     pub receiver_type: Option<String>,
@@ -211,7 +211,7 @@ pub struct AstIndirectCall {
     pub conditions: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstSlotWrite {
     pub lhs_slots: Vec<SlotKey>,
     pub lhs_field: Option<String>,
@@ -222,7 +222,7 @@ pub struct AstSlotWrite {
     pub conditions: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstSlotCopy {
     pub dst_slots: Vec<SlotKey>,
     pub src_slots: Vec<SlotKey>,
@@ -230,7 +230,7 @@ pub struct AstSlotCopy {
     pub expr: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstParamForward {
     pub param_index: usize,
     pub callee: String,
@@ -239,7 +239,7 @@ pub struct AstParamForward {
     pub expr: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeFieldSummary {
     pub name: String,
     pub base_type: String,
@@ -248,7 +248,7 @@ pub struct TypeFieldSummary {
     pub array_dims: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypeKind {
     Struct,
     Union,
@@ -257,7 +257,7 @@ pub enum TypeKind {
     TypedefAlias(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeDefSummary {
     pub name: String,
     pub kind: TypeKind,
@@ -266,14 +266,14 @@ pub struct TypeDefSummary {
     pub is_ptr_alias: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructInitFieldBinding {
     pub field: String,
     pub target_fn: String,
     pub line: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalVarSummary {
     pub name: String,
     pub type_str: String,
@@ -324,14 +324,14 @@ pub struct FuncSummary {
     pub heap_apis: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclRef {
     pub name: String,
     pub is_extern: bool,
     pub line: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacroCallInfo {
     pub macro_name: String,
     pub args: Vec<String>,

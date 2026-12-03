@@ -100,43 +100,66 @@ pub fn scan_all_code_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (sources, headers)
 }
 
+fn ensure_scanned<'a>(
+    slot: &'a mut Option<(Vec<PathBuf>, Vec<PathBuf>)>,
+    root: &Path,
+) -> (&'a [PathBuf], &'a [PathBuf]) {
+    let pair = slot.get_or_insert_with(|| scan_all_code_files(root));
+    (&pair.0, &pair.1)
+}
+
+fn has_linux_kbuild_marker(root: &Path) -> bool {
+    if root.join("Kbuild").is_file() {
+        return true;
+    }
+    if root.join("Makefile").is_file() {
+        if let Some(mk) = read_text_auto(&root.join("Makefile")) {
+            return mk.contains("obj-m")
+                || mk.contains("obj-y")
+                || mk.contains("obj-$(")
+                || mk.contains("KERNELDIR");
+        }
+    }
+    false
+}
+
 /// Discover unified zero-build workspace project model across 7 formats + #include reverse solver.
+/// Lazily defers full-workspace `WalkDir` scanning so explicit project formats
+/// (`compile_commands.json`, Keil `.uvprojx`, IAR `.ewp`, explicit `Makefile`) avoid walking
+/// tens of thousands of unrelated SDK files on cold start.
 pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
     let root_canon = fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
-    let (all_sources, all_headers) = scan_all_code_files(&root_canon);
+    let mut scanned: Option<(Vec<PathBuf>, Vec<PathBuf>)> = None;
 
     let (msp_bytes, msp_source) = detect_linker_or_startup_stack(&root_canon);
 
-    // 1. Existing compile_commands.json
+    // 1. Existing compile_commands.json (no full workspace WalkDir needed)
     if let Some(cdb_path) = find_compile_commands_json(&root_canon) {
-        if let Some(mut model) =
-            parse_compile_commands_json(&root_canon, &cdb_path, &all_sources, &all_headers)
-        {
+        if let Some(mut model) = parse_compile_commands_json(&root_canon, &cdb_path) {
             attach_msp_info(&mut model, msp_bytes, msp_source);
             return model;
         }
     }
 
     // 2. Linux Kernel Kbuild / Makefile + .config
-    if let Some(mut model) = try_parse_linux_kbuild(&root_canon, &all_sources, &all_headers) {
-        return {
-            attach_msp_info(&mut model, msp_bytes, msp_source);
-            model
-        };
-    }
-
-    // 3. Keil MDK (.uvprojx / .uvproj)
-    if let Some(keil_file) = find_file_with_exts(&root_canon, &["uvprojx", "uvproj"], 4) {
-        if let Some(mut model) =
-            parse_keil_uvproj(&root_canon, &keil_file, &all_sources, &all_headers)
-        {
+    if has_linux_kbuild_marker(&root_canon) {
+        let (all_sources, all_headers) = ensure_scanned(&mut scanned, &root_canon);
+        if let Some(mut model) = try_parse_linux_kbuild(&root_canon, all_sources, all_headers) {
             attach_msp_info(&mut model, msp_bytes, msp_source);
             return model;
         }
     }
 
-    // 4. IAR (.eww / .ewp)
-    if let Some(mut model) = try_parse_iar(&root_canon, &all_sources, &all_headers) {
+    // 3. Keil MDK (.uvprojx / .uvproj) (no full workspace WalkDir needed)
+    if let Some(keil_file) = find_file_with_exts(&root_canon, &["uvprojx", "uvproj"], 4) {
+        if let Some(mut model) = parse_keil_uvproj(&root_canon, &keil_file) {
+            attach_msp_info(&mut model, msp_bytes, msp_source);
+            return model;
+        }
+    }
+
+    // 4. IAR (.eww / .ewp) (no full workspace WalkDir needed)
+    if let Some(mut model) = try_parse_iar(&root_canon) {
         attach_msp_info(&mut model, msp_bytes, msp_source);
         return model;
     }
@@ -144,9 +167,8 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
     // 5. EIDE (.eide/eide.yml)
     let eide_path = root_canon.join(".eide").join("eide.yml");
     if eide_path.is_file() {
-        if let Some(mut model) =
-            parse_eide_yml(&root_canon, &eide_path, &all_sources, &all_headers)
-        {
+        let (all_sources, all_headers) = ensure_scanned(&mut scanned, &root_canon);
+        if let Some(mut model) = parse_eide_yml(&root_canon, &eide_path, all_sources, all_headers) {
             attach_msp_info(&mut model, msp_bytes, msp_source);
             return model;
         }
@@ -155,9 +177,8 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
     // 6. Static CMakeLists.txt
     let cmake_root = root_canon.join("CMakeLists.txt");
     if cmake_root.is_file() {
-        if let Some(mut model) =
-            parse_cmake_static(&root_canon, &all_sources, &all_headers)
-        {
+        let (all_sources, all_headers) = ensure_scanned(&mut scanned, &root_canon);
+        if let Some(mut model) = parse_cmake_static(&root_canon, all_sources, all_headers) {
             attach_msp_info(&mut model, msp_bytes, msp_source);
             return model;
         }
@@ -166,7 +187,7 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
     // 7. Generic static Makefile
     if let Some(makefile_path) = find_makefile(&root_canon) {
         if let Some(mut model) =
-            parse_makefile_static(&root_canon, &makefile_path, &all_sources, &all_headers)
+            parse_makefile_static(&root_canon, &makefile_path, &mut scanned)
         {
             attach_msp_info(&mut model, msp_bytes, msp_source);
             return model;
@@ -176,8 +197,9 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
     // 8. .vscode/c_cpp_properties.json
     let cpp_props = root_canon.join(".vscode").join("c_cpp_properties.json");
     if cpp_props.is_file() {
+        let (all_sources, all_headers) = ensure_scanned(&mut scanned, &root_canon);
         if let Some(mut model) =
-            parse_cpp_properties(&root_canon, &cpp_props, &all_sources, &all_headers)
+            parse_cpp_properties(&root_canon, &cpp_props, all_sources, all_headers)
         {
             attach_msp_info(&mut model, msp_bytes, msp_source);
             return model;
@@ -185,6 +207,10 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
     }
 
     // 9. Pure bare directory fallback -> #include Reverse Path Solver
+    let (all_sources, all_headers) = match scanned {
+        Some(pair) => pair,
+        None => scan_all_code_files(&root_canon),
+    };
     let inferred_incs = infer_include_dirs_from_sources(&root_canon, &all_sources, &all_headers);
     let domain = infer_domain_from_paths_and_files(&root_canon, &all_sources, &all_headers);
     let arch_bits = if domain == DomainProfile::EmbeddedMcu { 32 } else { 64 };
@@ -199,7 +225,7 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
             compiler_flavor: CompilerFlavor::Unknown,
             arch_bits,
             sources: all_sources.clone(),
-            headers: all_headers.clone(),
+            headers: Vec::new(),
             include_dirs: inferred_incs,
             defines: Vec::new(),
             excluded_files: Vec::new(),
@@ -401,7 +427,8 @@ pub fn infer_include_dirs_from_sources(
                         PathBuf::from(prefix)
                     };
                     if inc_root.is_dir() {
-                        *dir_scores.entry(inc_root).or_insert(0) += 1;
+                        let canon = fs::canonicalize(&inc_root).unwrap_or(inc_root);
+                        *dir_scores.entry(canon).or_insert(0) += 1;
                     }
                 }
             }
@@ -580,8 +607,6 @@ fn parse_define_token(raw: &str) -> Option<(String, Option<String>)> {
 fn parse_compile_commands_json(
     root: &Path,
     cdb_path: &Path,
-    all_sources: &[PathBuf],
-    all_headers: &[PathBuf],
 ) -> Option<WorkspaceProjectModel> {
     let text = read_text_auto(cdb_path)?;
     let val: Value = serde_json::from_str(&text).ok()?;
@@ -609,7 +634,12 @@ fn parse_compile_commands_json(
 
         if let Some(fstr) = item.get("file").and_then(|v| v.as_str()) {
             if let Some(p) = resolve_existing_path(&base_dir, fstr) {
-                if seen_src.insert(p.clone()) {
+                let is_c_cpp = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(is_source_ext)
+                    .unwrap_or(false);
+                if is_c_cpp && seen_src.insert(p.clone()) {
                     sources.push(p);
                 }
             }
@@ -690,7 +720,7 @@ fn parse_compile_commands_json(
     {
         DomainProfile::EmbeddedMcu
     } else {
-        infer_domain_from_paths_and_files(root, &sources, all_headers)
+        infer_domain_from_paths_and_files(root, &sources, &[])
     };
 
     Some(WorkspaceProjectModel {
@@ -702,8 +732,8 @@ fn parse_compile_commands_json(
             project_file: Some(cdb_path.to_path_buf()),
             compiler_flavor: flavor,
             arch_bits,
-            sources: if sources.is_empty() { all_sources.to_vec() } else { sources },
-            headers: all_headers.to_vec(),
+            sources: sources.clone(),
+            headers: Vec::new(),
             include_dirs,
             defines,
             excluded_files: Vec::new(),
@@ -711,8 +741,8 @@ fn parse_compile_commands_json(
             msp_stack_source: None,
         }],
         active_target_index: 0,
-        all_source_files: all_sources.to_vec(),
-        all_header_files: all_headers.to_vec(),
+        all_source_files: sources,
+        all_header_files: Vec::new(),
     })
 }
 
@@ -936,7 +966,7 @@ fn try_parse_linux_kbuild(
             compiler_flavor: CompilerFlavor::KernelGcc,
             arch_bits: 64,
             sources: target_sources,
-            headers: all_headers.to_vec(),
+            headers: Vec::new(),
             include_dirs,
             defines,
             excluded_files: Vec::new(),
@@ -1037,8 +1067,6 @@ fn is_keil_excluded(option_parent: roxmltree::Node, option_tag: &str) -> bool {
 fn parse_keil_uvproj(
     root: &Path,
     proj_file: &Path,
-    all_sources: &[PathBuf],
-    all_headers: &[PathBuf],
 ) -> Option<WorkspaceProjectModel> {
     let xml = read_text_auto(proj_file)?;
     let doc = roxmltree::Document::parse(&xml).ok()?;
@@ -1097,6 +1125,8 @@ fn parse_keil_uvproj(
 
         let mut sources = Vec::new();
         let mut seen_src = HashSet::new();
+        let mut headers = Vec::new();
+        let mut seen_hdr = HashSet::new();
         let mut excluded_files = Vec::new();
         let mut seen_exc = HashSet::new();
 
@@ -1114,11 +1144,16 @@ fn parse_keil_uvproj(
                         let file_excluded = grp_excluded || is_keil_excluded(fnode, "FileOption");
                         if let Some(fpath_raw) = first_child_text(fnode, "FilePath") {
                             if let Some(p) = resolve_existing_path(proj_dir, fpath_raw) {
+                                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
                                 if file_excluded {
                                     if seen_exc.insert(p.clone()) {
                                         excluded_files.push(p);
                                     }
-                                } else if seen_src.insert(p.clone()) {
+                                } else if is_header_ext(ext) {
+                                    if seen_hdr.insert(p.clone()) {
+                                        headers.push(p);
+                                    }
+                                } else if is_source_ext(ext) && seen_src.insert(p.clone()) {
                                     sources.push(p);
                                 }
                             }
@@ -1135,7 +1170,7 @@ fn parse_keil_uvproj(
                 compiler_flavor: flavor,
                 arch_bits: 32,
                 sources,
-                headers: all_headers.to_vec(),
+                headers,
                 include_dirs,
                 defines,
                 excluded_files,
@@ -1149,14 +1184,31 @@ fn parse_keil_uvproj(
         return None;
     }
 
+    let mut all_source_files = Vec::new();
+    let mut seen_all_src = HashSet::new();
+    let mut all_header_files = Vec::new();
+    let mut seen_all_hdr = HashSet::new();
+    for t in &targets {
+        for s in &t.sources {
+            if seen_all_src.insert(s.clone()) {
+                all_source_files.push(s.clone());
+            }
+        }
+        for h in &t.headers {
+            if seen_all_hdr.insert(h.clone()) {
+                all_header_files.push(h.clone());
+            }
+        }
+    }
+
     Some(WorkspaceProjectModel {
         root_dir: root.to_path_buf(),
         domain_profile: DomainProfile::EmbeddedMcu,
         source_kind: ProjectSourceKind::KeilUvprojx,
         targets,
         active_target_index: 0,
-        all_source_files: all_sources.to_vec(),
-        all_header_files: all_headers.to_vec(),
+        all_source_files,
+        all_header_files,
     })
 }
 
@@ -1164,11 +1216,7 @@ fn parse_keil_uvproj(
 // 4. IAR (.eww / .ewp)
 // ============================================================================
 
-fn try_parse_iar(
-    root: &Path,
-    all_sources: &[PathBuf],
-    all_headers: &[PathBuf],
-) -> Option<WorkspaceProjectModel> {
+fn try_parse_iar(root: &Path) -> Option<WorkspaceProjectModel> {
     let mut ewp_files = Vec::new();
     if let Some(eww) = find_file_with_exts(root, &["eww"], 3) {
         if let Some(xml) = read_text_auto(&eww) {
@@ -1262,6 +1310,8 @@ fn try_parse_iar(
 
         let mut sources = Vec::new();
         let mut seen_src = HashSet::new();
+        let mut headers = Vec::new();
+        let mut seen_hdr = HashSet::new();
         let mut excluded_files = Vec::new();
         for fnode in doc
             .descendants()
@@ -1274,6 +1324,7 @@ fn try_parse_iar(
             let Some(p) = resolve_existing_path(proj_dir, &clean) else {
                 continue;
             };
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
             let is_excl = fnode
                 .descendants()
                 .filter(|n| n.is_element() && n.tag_name().name() == "excluded")
@@ -1281,7 +1332,11 @@ fn try_parse_iar(
                 .any(|c| c.text().map(str::trim) == Some(cfg_name));
             if is_excl {
                 excluded_files.push(p);
-            } else if seen_src.insert(p.clone()) {
+            } else if is_header_ext(ext) {
+                if seen_hdr.insert(p.clone()) {
+                    headers.push(p);
+                }
+            } else if is_source_ext(ext) && seen_src.insert(p.clone()) {
                 sources.push(p);
             }
         }
@@ -1293,7 +1348,7 @@ fn try_parse_iar(
                 compiler_flavor: flavor,
                 arch_bits,
                 sources,
-                headers: all_headers.to_vec(),
+                headers,
                 include_dirs,
                 defines,
                 excluded_files,
@@ -1307,14 +1362,31 @@ fn try_parse_iar(
         return None;
     }
 
+    let mut all_source_files = Vec::new();
+    let mut seen_all_src = HashSet::new();
+    let mut all_header_files = Vec::new();
+    let mut seen_all_hdr = HashSet::new();
+    for t in &cfg_targets {
+        for s in &t.sources {
+            if seen_all_src.insert(s.clone()) {
+                all_source_files.push(s.clone());
+            }
+        }
+        for h in &t.headers {
+            if seen_all_hdr.insert(h.clone()) {
+                all_header_files.push(h.clone());
+            }
+        }
+    }
+
     Some(WorkspaceProjectModel {
         root_dir: root.to_path_buf(),
         domain_profile: DomainProfile::EmbeddedMcu,
         source_kind: ProjectSourceKind::IarEwp,
         targets: cfg_targets,
         active_target_index: 0,
-        all_source_files: all_sources.to_vec(),
-        all_header_files: all_headers.to_vec(),
+        all_source_files,
+        all_header_files,
     })
 }
 
@@ -1431,7 +1503,7 @@ fn parse_eide_yml(
             compiler_flavor: CompilerFlavor::Gcc,
             arch_bits: 32,
             sources,
-            headers: all_headers.to_vec(),
+            headers: Vec::new(),
             include_dirs,
             defines,
             excluded_files,
@@ -1548,7 +1620,7 @@ fn parse_cmake_static(
             compiler_flavor: CompilerFlavor::Gcc,
             arch_bits,
             sources: all_sources.to_vec(),
-            headers: all_headers.to_vec(),
+            headers: Vec::new(),
             include_dirs,
             defines,
             excluded_files: Vec::new(),
@@ -1599,8 +1671,7 @@ fn join_make_continuations(raw: &str) -> String {
 fn parse_makefile_static(
     root: &Path,
     makefile_path: &Path,
-    all_sources: &[PathBuf],
-    all_headers: &[PathBuf],
+    scanned: &mut Option<(Vec<PathBuf>, Vec<PathBuf>)>,
 ) -> Option<WorkspaceProjectModel> {
     let raw = read_text_auto(makefile_path)?;
     let joined = join_make_continuations(&raw);
@@ -1672,18 +1743,24 @@ fn parse_makefile_static(
         }
     }
 
-    if sources.is_empty() {
-        sources = all_sources.to_vec();
-    }
-    if include_dirs.is_empty() {
-        include_dirs = infer_include_dirs_from_sources(root, &sources, all_headers);
-    }
+    let (all_sources_vec, all_headers_vec) = if sources.is_empty() || include_dirs.is_empty() {
+        let (s, h) = ensure_scanned(scanned, root);
+        if sources.is_empty() {
+            sources = s.to_vec();
+        }
+        if include_dirs.is_empty() {
+            include_dirs = infer_include_dirs_from_sources(root, &sources, h);
+        }
+        (s.to_vec(), h.to_vec())
+    } else {
+        (sources.clone(), Vec::new())
+    };
 
     let is_arm_gcc = raw.contains("arm-none-eabi");
     let domain = if is_arm_gcc {
         DomainProfile::EmbeddedMcu
     } else {
-        infer_domain_from_paths_and_files(root, &sources, all_headers)
+        infer_domain_from_paths_and_files(root, &sources, &all_headers_vec)
     };
     let arch_bits = if is_arm_gcc || domain == DomainProfile::EmbeddedMcu {
         32
@@ -1701,7 +1778,7 @@ fn parse_makefile_static(
             compiler_flavor: CompilerFlavor::Gcc,
             arch_bits,
             sources,
-            headers: all_headers.to_vec(),
+            headers: Vec::new(),
             include_dirs,
             defines,
             excluded_files: Vec::new(),
@@ -1709,8 +1786,8 @@ fn parse_makefile_static(
             msp_stack_source: None,
         }],
         active_target_index: 0,
-        all_source_files: all_sources.to_vec(),
-        all_header_files: all_headers.to_vec(),
+        all_source_files: all_sources_vec,
+        all_header_files: all_headers_vec,
     })
 }
 
@@ -1766,7 +1843,7 @@ fn parse_cpp_properties(
             compiler_flavor: CompilerFlavor::Unknown,
             arch_bits: 64,
             sources: all_sources.to_vec(),
-            headers: all_headers.to_vec(),
+            headers: Vec::new(),
             include_dirs,
             defines,
             excluded_files: Vec::new(),
@@ -1799,7 +1876,7 @@ fn detect_linker_or_startup_stack(root: &Path) -> (Option<u32>, Option<String>) 
         )
         .unwrap()
     });
-    for entry in WalkDir::new(root)
+    for (visited, entry) in WalkDir::new(root)
         .max_depth(4)
         .into_iter()
         .filter_entry(|e| {
@@ -1808,7 +1885,11 @@ fn detect_linker_or_startup_stack(root: &Path) -> (Option<u32>, Option<String>) 
                 || !is_ignored_dir_name(&e.file_name().to_string_lossy())
         })
         .flatten()
+        .enumerate()
     {
+        if visited > 4000 {
+            break;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -1901,5 +1982,23 @@ mod tests {
         let t = model.active_target().unwrap();
         let custom_inc_canon = fs::canonicalize(root.join("custom_inc")).unwrap();
         assert!(t.include_dirs.contains(&custom_inc_canon));
+    }
+
+    #[test]
+    fn test_empty_or_stale_compile_commands_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(
+            root.join("compile_commands.json"),
+            r#"[{"directory": "/nonexistent", "file": "does_not_exist.c", "command": "gcc -c does_not_exist.c"}]"#,
+        )
+        .unwrap();
+
+        let model = discover_project_model(root);
+        assert_eq!(model.source_kind, ProjectSourceKind::IncludeInferred);
+        let t = model.active_target().unwrap();
+        assert_eq!(t.sources.len(), 1);
     }
 }

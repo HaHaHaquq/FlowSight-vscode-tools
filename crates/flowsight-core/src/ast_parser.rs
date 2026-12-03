@@ -49,47 +49,22 @@ pub fn parse_file_summary(
     };
     let is_cpp = is_cpp_file(rel_file, raw_content);
 
-    // 1. Collect #include and #define before pruning (on raw content)
-    let includes = extract_includes(raw_content);
-    let (all_defines, mut const_macros) = extract_defines(raw_content, external_consts);
-    let mut merged_defines = project_defines.clone();
-    for (k, v) in &all_defines {
-        merged_defines.entry(k.clone()).or_insert_with(|| v.clone());
-    }
-
-    // 2. Line-preserving preprocessor pruning
-    let prune_res = prune_inactive_branches(raw_content, &merged_defines, strict_macros);
+    // 1. Single-pass sequential branch pruning (tracks #define/#undef top-to-bottom so
+    //    header guards `#ifndef FOO_H / #define FOO_H` stay intact and dead `#if 0` /
+    //    inactive chip `#ifdef` branches are excluded from both includes and defines).
+    let prune_res = prune_inactive_branches(raw_content, project_defines, strict_macros);
     let source = &prune_res.pruned_source;
+    let includes = extract_includes(source);
+    let (all_defines, mut const_macros) = extract_defines(source, external_consts);
 
     // Update consts with any external macros
     for (k, v) in external_consts {
         const_macros.entry(k.clone()).or_insert(*v);
     }
 
-    // 3. Parse AST using tree-sitter-c or tree-sitter-cpp
-    let mut parser = Parser::new();
-    let lang = if is_cpp {
-        tree_sitter_cpp::LANGUAGE.into()
-    } else {
-        tree_sitter_c::LANGUAGE.into()
-    };
-    if parser.set_language(&lang).is_err() {
-        return empty_summary(
-            rel_file,
-            abs_path,
-            mtime_ns,
-            file_size,
-            content_hash,
-            is_cpp,
-            is_header,
-            includes,
-            const_macros,
-            all_defines,
-            prune_res.pruned_lines,
-        );
-    }
-
-    let Some(tree) = parser.parse(source, None) else {
+    // 3. Parse AST using thread-local reusable tree-sitter-c / tree-sitter-cpp Parser
+    let tree_opt = parse_with_thread_local_parser(source, is_cpp);
+    let Some(tree) = tree_opt else {
         return empty_summary(
             rel_file,
             abs_path,
@@ -223,7 +198,7 @@ fn empty_summary(
     }
 }
 
-fn extract_includes(content: &str) -> Vec<String> {
+pub fn extract_includes(content: &str) -> Vec<String> {
     static INC_RE: OnceLock<Regex> = OnceLock::new();
     let inc_re = INC_RE.get_or_init(|| Regex::new(r#"#\s*include\s*["<]([^">]+)[">]"#).unwrap());
     let mut out = Vec::new();
@@ -237,38 +212,119 @@ fn extract_includes(content: &str) -> Vec<String> {
     out
 }
 
+/// Extract `#include` paths from active preprocessor branches only (skipping `#if 0` and
+/// inactive target/chip `#ifdef` branches). Also returns lightweight top-level `#define`s
+/// when `collect_defines` is requested (used for `*_conf.h` macro propagation during BFS).
+pub fn extract_active_includes(
+    raw_content: &str,
+    project_defines: &HashMap<String, Option<String>>,
+    strict_macros: bool,
+    collect_defines: bool,
+) -> (Vec<String>, HashMap<String, Option<String>>) {
+    let pruned = prune_inactive_branches(raw_content, project_defines, strict_macros);
+    let includes = extract_includes(&pruned.pruned_source);
+    let defines = if collect_defines {
+        let empty = HashMap::new();
+        extract_defines(&pruned.pruned_source, &empty).0
+    } else {
+        HashMap::new()
+    };
+    (includes, defines)
+}
+
+fn parse_with_thread_local_parser(source: &str, is_cpp: bool) -> Option<tree_sitter::Tree> {
+    use std::cell::RefCell;
+    thread_local! {
+        static C_PARSER: RefCell<Option<Parser>> = RefCell::new(None);
+        static CPP_PARSER: RefCell<Option<Parser>> = RefCell::new(None);
+    }
+    if is_cpp {
+        CPP_PARSER.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            if opt.is_none() {
+                let mut p = Parser::new();
+                p.set_language(&tree_sitter_cpp::LANGUAGE.into()).ok()?;
+                *opt = Some(p);
+            }
+            opt.as_mut()?.parse(source, None)
+        })
+    } else {
+        C_PARSER.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            if opt.is_none() {
+                let mut p = Parser::new();
+                p.set_language(&tree_sitter_c::LANGUAGE.into()).ok()?;
+                *opt = Some(p);
+            }
+            opt.as_mut()?.parse(source, None)
+        })
+    }
+}
+
 fn extract_defines(
     content: &str,
     external_consts: &HashMap<String, i64>,
 ) -> (HashMap<String, Option<String>>, HashMap<String, i64>) {
-    static DEF_RE: OnceLock<Regex> = OnceLock::new();
-    let def_re = DEF_RE.get_or_init(|| {
-        Regex::new(r"(?m)^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]+([^\r\n]+))?").unwrap()
-    });
-    let mut all_defines = HashMap::new();
+    let mut all_defines: HashMap<String, Option<String>> = HashMap::new();
     let mut consts = external_consts.clone();
-    for caps in def_re.captures_iter(content) {
-        let name = caps[1].to_string();
-        let val_opt = caps
-            .get(2)
-            .map(|m| {
-                m.as_str()
-                    .split("//")
-                    .next()
-                    .unwrap_or("")
-                    .split("/*")
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string()
-            })
-            .filter(|s| !s.is_empty());
-        if let Some(ref val) = val_opt {
-            if let Some(num) = eval_const_expr(val, &consts) {
-                consts.insert(name.clone(), num);
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if !trimmed.starts_with('#') {
+            continue;
+        }
+        let after_hash = trimmed[1..].trim_start();
+        if let Some(rest) = after_hash
+            .strip_prefix("define")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            let body = rest
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .split("/*")
+                .next()
+                .unwrap_or("")
+                .trim();
+            if body.is_empty() {
+                continue;
+            }
+            let name_end = body
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(body.len());
+            let name = &body[..name_end];
+            if !is_c_ident(name) {
+                continue;
+            }
+            let after_name = &body[name_end..];
+            let val_opt = if after_name.starts_with('(') {
+                None
+            } else {
+                let v = after_name.trim();
+                if v.is_empty() { None } else { Some(v.to_string()) }
+            };
+            if let Some(ref val) = val_opt {
+                if let Some(num) = eval_const_expr(val, &consts) {
+                    consts.insert(name.to_string(), num);
+                }
+            }
+            all_defines.insert(name.to_string(), val_opt);
+        } else if let Some(rest) = after_hash
+            .strip_prefix("undef")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            let ident = rest
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .split("/*")
+                .next()
+                .unwrap_or("")
+                .trim();
+            if is_c_ident(ident) {
+                all_defines.remove(ident);
+                consts.remove(ident);
             }
         }
-        all_defines.entry(name).or_insert(val_opt);
     }
     (all_defines, consts)
 }

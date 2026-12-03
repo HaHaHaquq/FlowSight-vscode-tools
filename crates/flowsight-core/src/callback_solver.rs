@@ -745,7 +745,7 @@ fn handle_async_registration_primitive<F, V, E>(
     }
 }
 
-fn is_known_async_primitive(name: &str) -> bool {
+pub fn is_known_async_primitive(name: &str) -> bool {
     matches!(
         name,
         "request_irq"
@@ -770,6 +770,18 @@ fn is_known_async_primitive(name: &str) -> bool {
             | "kthread_create"
             | "tasklet_init"
             | "pthread_create"
+    )
+}
+
+pub fn is_async_trigger_primitive(name: &str) -> bool {
+    matches!(
+        name,
+        "schedule_work"
+            | "schedule_delayed_work"
+            | "queue_work"
+            | "queue_delayed_work"
+            | "mod_timer"
+            | "add_timer"
     )
 }
 
