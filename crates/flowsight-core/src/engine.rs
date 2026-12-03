@@ -3,6 +3,7 @@ use crate::cache_store::{
     blake3_bytes, default_cache_dir, file_mtime_and_size, hash_defines, load_cache,
     save_cache_merged, AsyncCacheWriter,
 };
+use crate::function_xray::analyze_function_xray;
 use crate::project_db::{
     discover_project_model, is_header_ext, is_source_ext, normalize_slash, read_text_auto,
     synthesize_compile_commands,
@@ -13,7 +14,7 @@ use crate::stack_porting::{
 use crate::symbol_graph::SymbolGraph;
 use crate::types::{
     ArchLayer, ButterflySliceResponse, CodeLensItemDto, CursorResolveResponse, FeatureChainResponse,
-    FeatureEntryDto, FileSymbolSummary, IndexProgressPayload,
+    FeatureEntryDto, FileSymbolSummary, FunctionXRayResponse, IndexProgressPayload,
     IndexReadyPayload, PortingBundleResponse, ProjectSourceKind, SymbolNodeDto,
     WorkspaceInitSummary, WorkspaceProjectModel,
 };
@@ -816,6 +817,41 @@ impl WorkspaceEngine {
             .collect();
         hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
         hits.into_iter().take(limit).map(|(n, _)| n.clone()).collect()
+    }
+
+    pub fn get_function_xray(&self, symbol_id: &str) -> Result<FunctionXRayResponse, String> {
+        let node = self
+            .graph
+            .nodes
+            .get(symbol_id)
+            .ok_or_else(|| format!("未找到符号: {}", symbol_id))?;
+        if node.is_external || node.abs_path.is_empty() {
+            return Err(format!("符号 {}() 为外部声明或无本地源码，无法进行逻辑透视", node.name));
+        }
+        let active_defines: Vec<(String, Option<String>)> = self
+            .model
+            .active_target()
+            .map(|t| t.defines.clone())
+            .unwrap_or_default();
+        let mut defines_map: HashMap<String, Option<String>> = active_defines.into_iter().collect();
+        let strict_macros = !defines_map.is_empty();
+        for (h_rel, h_sum) in &self.summaries {
+            if h_rel != &node.file && is_header_path(h_rel) && is_config_header_name(h_rel) {
+                merge_non_guard_defines(&mut defines_map, &h_sum.all_defines);
+            }
+        }
+
+        analyze_function_xray(
+            &node.id,
+            &node.name,
+            &node.signature,
+            &node.file,
+            Path::new(&node.abs_path),
+            node.line_start,
+            node.line_end,
+            &defines_map,
+            strict_macros,
+        )
     }
 }
 

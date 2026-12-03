@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import "@xyflow/react/dist/style.css";
-import { HostStatePayload, LspHintItem } from "./types";
+import { FunctionXRayResponse, HostStatePayload, LspHintItem } from "./types";
 import { postToHost } from "./vscodeApi";
+import { useChainStore } from "./chain/store/useChainStore";
 import { LiveButterflyView } from "./components/relation/LiveButterflyView";
 import { StudioView } from "./components/studio/StudioView";
 
@@ -34,6 +35,14 @@ export function App() {
         if (Array.isArray(msg.lspOutgoingHints)) {
           setLspHints(msg.lspOutgoingHints as LspHintItem[]);
         }
+      } else if (msg.type === "FUNCTION_XRAY_DATA") {
+        useChainStore
+          .getState()
+          .setFunctionXRayResult(
+            (msg.payload as FunctionXRayResponse | null) ?? null,
+            typeof msg.error === "string" ? msg.error : null,
+            typeof msg.symbolId === "string" ? msg.symbolId : undefined
+          );
       }
     };
     window.addEventListener("message", onMsg);

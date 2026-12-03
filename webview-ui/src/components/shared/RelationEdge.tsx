@@ -15,6 +15,8 @@ export interface RelationEdgeCustomData extends Record<string, unknown> {
   conditions?: string[];
   isCriticalPath?: boolean;
   isRecursion?: boolean;
+  isHighlightedChain?: boolean;
+  dimmed?: boolean;
 }
 
 export const RelationEdge: React.FC<EdgeProps> = ({
@@ -40,32 +42,52 @@ export const RelationEdge: React.FC<EdgeProps> = ({
   const kind = edgeData?.kind ?? "DIRECT";
   const isCritical = Boolean(edgeData?.isCriticalPath);
   const isRec = Boolean(edgeData?.isRecursion);
+  const isHighlighted = Boolean(edgeData?.isHighlightedChain);
+  const dimmed = Boolean(edgeData?.dimmed);
 
   let stroke = "#64748b";
   let dash: string | undefined;
   let animated = false;
 
-  if (isCritical) {
-    stroke = "#ef4444";
+  if (isHighlighted) {
+    if (kind === "ASYNC_CALLBACK") {
+      stroke = "#f0ba75";
+      dash = "5 4";
+    } else if (kind === "OPS_TABLE") {
+      stroke = "#78c8db";
+      dash = "6 4";
+    } else if (kind === "WEAK_OVERRIDE") {
+      stroke = "#bfa3e6";
+      dash = "4 4";
+    } else {
+      stroke = "#7cc4fa";
+    }
+    animated = true;
+  } else if (isCritical) {
+    stroke = "#c9858d";
   } else if (isRec) {
-    stroke = "#d946ef";
+    stroke = "#a58cc9";
     dash = "5 4";
     animated = true;
   } else if (kind === "OPS_TABLE") {
-    stroke = "#22d3ee";
+    stroke = "#68a8b8";
     dash = "6 4";
     animated = true;
   } else if (kind === "ASYNC_CALLBACK") {
-    stroke = "#f59e0b";
+    stroke = "#d2a266";
     dash = "5 4";
     animated = true;
   } else if (kind === "WEAK_OVERRIDE") {
-    stroke = "#c084fc";
+    stroke = "#a58cc9";
     dash = "4 4";
   } else if (kind === "VIRTUAL_DISPATCH") {
-    stroke = "#34d399";
+    stroke = "#69ad99";
     dash = "6 3";
     animated = true;
+  }
+
+  if (dimmed) {
+    animated = false;
   }
 
   const labelText = edgeData?.label;
@@ -76,8 +98,9 @@ export const RelationEdge: React.FC<EdgeProps> = ({
         path={edgePath}
         style={{
           stroke,
-          strokeWidth: isCritical ? 3 : selected ? 2.5 : 1.6,
+          strokeWidth: isHighlighted ? 2.6 : isCritical ? 3 : selected ? 2.5 : 1.6,
           strokeDasharray: dash,
+          opacity: dimmed ? 0.14 : 1,
           animation: animated ? "dashdraw 0.8s linear infinite" : undefined,
         }}
       />
@@ -88,6 +111,7 @@ export const RelationEdge: React.FC<EdgeProps> = ({
               position: "absolute",
               transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
               pointerEvents: "all",
+              opacity: dimmed ? 0.2 : 1,
             }}
             title={
               [

@@ -462,6 +462,23 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     }
     if (type === "EXPORT_PORTING_BUNDLE") {
       await this.exportCurrentPortingBundle();
+      return;
+    }
+    if (type === "LOAD_FUNCTION_XRAY") {
+      const symbolId = String(msg.symbolId || "");
+      if (!symbolId) return;
+      try {
+        const xray = await this.daemon.request("studio/getFunctionXRay", { symbolId }, 4000);
+        this.postMessage({ type: "FUNCTION_XRAY_DATA", symbolId, payload: xray, error: null });
+      } catch (err) {
+        this.postMessage({
+          type: "FUNCTION_XRAY_DATA",
+          symbolId,
+          payload: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
     }
   }
 

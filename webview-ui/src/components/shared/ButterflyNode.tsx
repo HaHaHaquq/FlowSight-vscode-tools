@@ -9,6 +9,9 @@ export interface ButterflyNodeData extends Record<string, unknown> {
   showStack: boolean;
   isCriticalPath?: boolean;
   isRecursion?: boolean;
+  isSelectedFocus?: boolean;
+  isOnSelectedChain?: boolean;
+  isDimmedBySelection?: boolean;
   snippetExpanded?: boolean;
   onToggleSnippet?: (id: string) => void;
   onExpandDirection?: (dir: "UPSTREAM" | "DOWNSTREAM") => void;
@@ -17,34 +20,49 @@ export interface ButterflyNodeData extends Record<string, unknown> {
 }
 
 const LAYER_BADGE: Record<ArchLayer, { label: string; cls: string }> = {
-  APP: { label: "APP", cls: "bg-sky-500/20 text-sky-300 border-sky-400/40" },
-  CORE: { label: "CORE", cls: "bg-emerald-500/20 text-emerald-300 border-emerald-400/40" },
-  CALLBACK: { label: "CB", cls: "bg-amber-500/20 text-amber-300 border-amber-400/40" },
-  HAL: { label: "HAL", cls: "bg-rose-500/20 text-rose-300 border-rose-400/40" },
+  APP: { label: "APP", cls: "bg-[#859ce0]/20 text-[#b4c4f4] border-[#859ce0]/45" },
+  CORE: { label: "CORE", cls: "bg-[#69ad99]/20 text-[#9cd4c4] border-[#69ad99]/45" },
+  CALLBACK: { label: "CB", cls: "bg-[#d2a266]/20 text-[#ecc89a] border-[#d2a266]/45" },
+  HAL: { label: "HAL", cls: "bg-[#c9858d]/20 text-[#e6b3ba] border-[#c9858d]/45" },
 };
 
 export const ButterflyNode: React.FC<{ data: ButterflyNodeData; selected?: boolean }> = ({
   data,
   selected,
 }) => {
-  const { symbol, role, showStack, isCriticalPath, isRecursion, snippetExpanded } = data;
+  const {
+    symbol,
+    role,
+    showStack,
+    isCriticalPath,
+    isRecursion,
+    isSelectedFocus,
+    isOnSelectedChain,
+    isDimmedBySelection,
+    snippetExpanded,
+  } = data;
   const badge = LAYER_BADGE[symbol.layer] ?? LAYER_BADGE.CORE;
   const isCenter = role === "CENTER";
   const hasStackWarn = symbol.stackWarnings.length > 0 || symbol.stackBytes >= 256;
 
-  const borderCls = isCriticalPath
-    ? "border-red-500 shadow-[0_0_16px_rgba(239,68,68,0.45)]"
+  const borderCls = isSelectedFocus
+    ? "border-[#7cc4fa] ring-2 ring-[#7cc4fa]/35 shadow-[0_6px_24px_rgba(124,196,250,0.3)]"
+    : isCriticalPath
+    ? "border-[#c9858d] shadow-[0_0_16px_rgba(201,133,141,0.4)]"
     : isRecursion
-    ? "border-fuchsia-500 shadow-[0_0_14px_rgba(217,70,239,0.45)]"
+    ? "border-[#a58cc9] shadow-[0_0_14px_rgba(165,140,201,0.4)]"
     : isCenter
-    ? "border-cyan-400 shadow-[0_0_18px_rgba(56,189,248,0.35)]"
+    ? "border-[#7cc4fa] shadow-[0_0_18px_rgba(124,196,250,0.35)]"
+    : isOnSelectedChain
+    ? "border-[#7cc4fa]/65 shadow-[0_4px_18px_rgba(124,196,250,0.18)]"
     : selected
     ? "border-sky-400"
     : "border-[var(--fs-border)]";
 
   return (
     <div
-      className={`group relative rounded-lg border bg-[var(--fs-panel)] px-3 py-2 text-left transition-all ${borderCls} ${
+      style={{ opacity: isDimmedBySelection ? 0.24 : 1 }}
+      className={`group relative rounded-lg border bg-[var(--fs-panel)] px-3 py-2 text-left transition-all duration-150 ${borderCls} ${
         isCenter ? "min-w-[260px] max-w-[300px]" : "min-w-[220px] max-w-[265px]"
       }`}
     >

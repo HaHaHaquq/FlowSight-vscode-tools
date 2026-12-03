@@ -16,12 +16,15 @@ import {
   Lock,
   PanelBottom,
   PanelRight,
+  ScanSearch,
   Unlock,
 } from "lucide-react";
 import { HostStatePayload, LspHintItem, SymbolNodeDto } from "../../types";
 import { postToHost } from "../../vscodeApi";
+import { useChainStore } from "../../chain/store/useChainStore";
 import { ButterflyNode, ButterflyNodeData } from "../shared/ButterflyNode";
 import { RelationEdge, RelationEdgeCustomData } from "../shared/RelationEdge";
+import { FunctionXRayDrawer } from "../studio/FunctionXRayDrawer";
 
 const nodeTypes = { butterflyNode: ButterflyNode };
 const edgeTypes = { relationEdge: RelationEdge };
@@ -109,6 +112,9 @@ function layoutButterfly(
 export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
   const [showStack, setShowStack] = useState(true);
   const [selectedEdgeInfo, setSelectedEdgeInfo] = useState<string | null>(null);
+  const xraySymbolId = useChainStore((s) => s.xraySymbolId);
+  const openFunctionXRay = useChainStore((s) => s.openFunctionXRay);
+  const closeFunctionXRay = useChainStore((s) => s.closeFunctionXRay);
 
   const { nodes, edges } = useMemo(
     () => layoutButterfly(state, showStack),
@@ -212,6 +218,27 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
               </>
             )}
           </button>
+          {slice && !slice.center.isExternal && (
+            <button
+              type="button"
+              onClick={() => {
+                if (xraySymbolId === slice.center.id) {
+                  closeFunctionXRay();
+                } else {
+                  openFunctionXRay(slice.center.id);
+                }
+              }}
+              className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium ${
+                xraySymbolId
+                  ? "border-sky-400/70 bg-sky-500/20 text-sky-200"
+                  : "border-[var(--fs-border)] text-[var(--fs-muted)] hover:border-cyan-400 hover:text-[var(--fs-fg)]"
+              }`}
+              title="透视当前焦点函数的内部状态机 / 控制流、前置守卫与核心变量"
+            >
+              <ScanSearch className="h-3.5 w-3.5" />
+              逻辑透视
+            </button>
+          )}
           <button
             type="button"
             onClick={() => postToHost({ type: "SET_UI_MODE", mode: "STUDIO" })}
@@ -265,8 +292,9 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
         </div>
       )}
 
-      {/* Canvas */}
-      <div className="relative flex-1 min-h-0">
+      {/* Canvas + Optional Function X-Ray Drawer */}
+      <div className="relative flex flex-1 min-h-0 overflow-hidden">
+        <div className="relative flex-1 min-w-0 h-full">
         {!slice ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-[var(--fs-muted)]">
             <p className="text-sm font-semibold text-[var(--fs-fg)]">FlowSight — 光标即焦点实时关系图</p>
@@ -329,6 +357,8 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
             </ReactFlow>
           </ReactFlowProvider>
         )}
+        </div>
+        {xraySymbolId && <FunctionXRayDrawer />}
       </div>
 
       {/* Legend */}

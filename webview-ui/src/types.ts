@@ -191,3 +191,87 @@ export interface LspHintItem {
   filePath: string;
   line1Based: number;
 }
+
+export interface XRayGuardDto {
+  cond: string;
+  exit: string;
+  line: number;
+}
+
+export interface XRayStepDto {
+  id: string;
+  kind: "step" | "loop" | "loop_item" | "branch" | "exit" | "label_group" | string;
+  title: string;
+  lineStart: number;
+  lineEnd: number;
+  loopCond?: string | null;
+  brief: string;
+  varsRead: string[];
+  varsWrite: string[];
+  calls: string[];
+  guards: XRayGuardDto[];
+  comments: string[];
+  okExit?: string | null;
+}
+
+export interface XRayFsmTransitionDto {
+  from: string;
+  to: string;
+  cond: string;
+  viaLabel?: string | null;
+  kind: "normal" | "warn" | "err" | "ok" | string;
+}
+
+export interface XRayFsmStateDto {
+  name: string;
+  lineStart: number;
+  lineEnd: number;
+  summary: string;
+  varsRead: string[];
+  varsWrite: string[];
+  calls: string[];
+  comments: string[];
+  transitions: XRayFsmTransitionDto[];
+}
+
+export interface XRayFsmDto {
+  stateVar: string;
+  states: XRayFsmStateDto[];
+  transitions: XRayFsmTransitionDto[];
+}
+
+export interface XRayVarDto {
+  name: string;
+  role: string;
+  reads: number;
+  writes: number;
+  summary: string;
+}
+
+export interface XRayExitDto {
+  kind: "ok" | "err" | "warn" | "goto_label" | string;
+  label: string;
+  expr: string;
+  line: number;
+  cond: string;
+}
+
+export interface FunctionXRayResponse {
+  symbolId: string;
+  name: string;
+  signature: string;
+  file: string;
+  absPath: string;
+  lineStart: number;
+  lineEnd: number;
+  lineCount: number;
+  pattern: "FSM" | "LOOP_DISPATCH" | "GUARD_PIPELINE" | "STEP_FLOW" | string;
+  patternLabel: string;
+  summary: string;
+  badges: string[];
+  preGates: XRayStepDto[];
+  fsm: XRayFsmDto | null;
+  steps: XRayStepDto[];
+  coreVars: XRayVarDto[];
+  exits: XRayExitDto[];
+}
