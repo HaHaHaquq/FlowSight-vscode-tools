@@ -914,9 +914,16 @@ impl SymbolGraph {
             }
         }
 
-        // 5. Refresh feature entries only if the call-graph topology changed
+        // 5. Refresh feature entries if call-graph topology changed; otherwise keep line/summary fresh
         if old_direct_targets != new_direct_targets {
             self.entries = self.discover_entries(all_summaries);
+        } else {
+            for entry in &mut self.entries {
+                if let Some(node) = self.nodes.get(&entry.entry_node_id) {
+                    entry.line_start = node.line_start;
+                    entry.summary = node.brief.clone();
+                }
+            }
         }
 
         true

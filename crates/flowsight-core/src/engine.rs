@@ -162,69 +162,103 @@ impl WorkspaceEngine {
         let mut discovered_headers = 0usize;
         let mut bfs_defines = defines_map.clone();
         let mut inc_resolve_cache: HashMap<(String, String), Option<PathBuf>> = HashMap::new();
+        let mut bfs_pass = 0usize;
 
-        while let Some(abs) = queue.pop_front() {
-            let rel = to_workspace_rel(&model.root_dir, &abs);
-            if !seen_rel.insert(rel.clone()) {
-                continue;
-            }
-            let is_hdr = is_header_path(&rel);
-            let is_cfg_hdr = is_hdr && is_config_header_name(&rel);
-
-            let (mtime_ns, file_size) = file_mtime_and_size(&abs);
-            let mut active_includes: Option<Vec<String>> = None;
-
-            if let Some(prev) = cached_map.get(&rel) {
-                if prev.mtime_ns == mtime_ns && prev.file_size == file_size && mtime_ns != 0 {
-                    cache_hit_count += 1;
-                    active_includes = Some(prev.includes.clone());
-                    if is_cfg_hdr {
-                        merge_non_guard_defines(&mut bfs_defines, &prev.all_defines);
-                    }
-                    summaries.insert(rel.clone(), prev.clone());
-                }
-            }
-
-            if active_includes.is_none() {
-                let Some(text) = read_text_auto(&abs) else {
+        loop {
+            let prev_def_count = bfs_defines.len();
+            while let Some(abs) = queue.pop_front() {
+                let rel = to_workspace_rel(&model.root_dir, &abs);
+                if !seen_rel.insert(rel.clone()) {
                     continue;
-                };
-                let chash = blake3_bytes(text.as_bytes());
+                }
+                let is_hdr = is_header_path(&rel);
+                let is_cfg_hdr = is_hdr && is_config_header_name(&rel);
+
+                let (mtime_ns, file_size) = file_mtime_and_size(&abs);
+                let mut active_includes: Option<Vec<String>> = None;
+
                 if let Some(prev) = cached_map.get(&rel) {
-                    if prev.content_hash == chash {
-                        let mut updated = prev.clone();
-                        updated.mtime_ns = mtime_ns;
-                        updated.file_size = file_size;
+                    if prev.mtime_ns == mtime_ns && prev.file_size == file_size && mtime_ns != 0 {
                         cache_hit_count += 1;
-                        active_includes = Some(updated.includes.clone());
+                        active_includes = Some(prev.includes.clone());
                         if is_cfg_hdr {
-                            merge_non_guard_defines(&mut bfs_defines, &updated.all_defines);
+                            merge_non_guard_defines(&mut bfs_defines, &prev.all_defines);
                         }
-                        summaries.insert(rel.clone(), updated);
+                        summaries.insert(rel.clone(), prev.clone());
                     }
                 }
+
                 if active_includes.is_none() {
-                    let (incs, cfg_defs) =
-                        extract_active_includes(&text, &bfs_defines, strict_macros, is_cfg_hdr);
-                    if is_cfg_hdr {
-                        merge_non_guard_defines(&mut bfs_defines, &cfg_defs);
+                    let Some(text) = read_text_auto(&abs) else {
+                        continue;
+                    };
+                    let chash = blake3_bytes(text.as_bytes());
+                    if let Some(prev) = cached_map.get(&rel) {
+                        if prev.content_hash == chash {
+                            let mut updated = prev.clone();
+                            updated.mtime_ns = mtime_ns;
+                            updated.file_size = file_size;
+                            cache_hit_count += 1;
+                            active_includes = Some(updated.includes.clone());
+                            if is_cfg_hdr {
+                                merge_non_guard_defines(&mut bfs_defines, &updated.all_defines);
+                            }
+                            summaries.insert(rel.clone(), updated);
+                        }
                     }
-                    active_includes = Some(incs);
-                    if is_hdr {
-                        to_parse_headers.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
-                    } else {
-                        to_parse_sources.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
+                    if active_includes.is_none() {
+                        let (incs, cfg_defs) =
+                            extract_active_includes(&text, &bfs_defines, strict_macros, is_cfg_hdr);
+                        if is_cfg_hdr {
+                            merge_non_guard_defines(&mut bfs_defines, &cfg_defs);
+                        }
+                        active_includes = Some(incs);
+                        if is_hdr {
+                            to_parse_headers.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
+                        } else {
+                            to_parse_sources.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
+                        }
+                    }
+                }
+
+                if let Some(incs) = active_includes {
+                    for inc in incs {
+                        if discovered_headers >= MAX_CLOSURE_HEADERS {
+                            break;
+                        }
+                        if let Some(resolved) = resolve_include_path(
+                            &abs,
+                            &inc,
+                            &include_dirs,
+                            &model.root_dir,
+                            &mut inc_resolve_cache,
+                        ) {
+                            if enqueue_path(resolved, &mut queue, &mut visited_keys) {
+                                discovered_headers += 1;
+                            }
+                        }
                     }
                 }
             }
 
-            if let Some(incs) = active_includes {
+            // If `*conf*`/`*cfg*` headers unlocked new macros during BFS, re-scan already-read
+            // files in memory so conditional `#include`s that appeared earlier in the queue
+            // (e.g. `app.c` popped before `usb_conf.h`) also enter the closure on cold start.
+            bfs_pass += 1;
+            if bfs_defines.len() == prev_def_count
+                || bfs_pass >= 3
+                || discovered_headers >= MAX_CLOSURE_HEADERS
+            {
+                break;
+            }
+            for (_, abs, text, _, _, _) in to_parse_sources.iter().chain(to_parse_headers.iter()) {
+                let (incs, _) = extract_active_includes(text, &bfs_defines, strict_macros, false);
                 for inc in incs {
                     if discovered_headers >= MAX_CLOSURE_HEADERS {
                         break;
                     }
                     if let Some(resolved) = resolve_include_path(
-                        &abs,
+                        abs,
                         &inc,
                         &include_dirs,
                         &model.root_dir,
@@ -235,6 +269,9 @@ impl WorkspaceEngine {
                         }
                     }
                 }
+            }
+            if queue.is_empty() {
+                break;
             }
         }
 
@@ -458,7 +495,8 @@ impl WorkspaceEngine {
         if !is_source_ext(ext) && !is_header_ext(ext) {
             return false;
         }
-        let rel = self.graph.to_rel_path(file_path);
+        let abs = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
+        let rel = to_workspace_rel(&self.model.root_dir, &abs);
         if self.summaries.contains_key(&rel) {
             return false;
         }
@@ -483,7 +521,7 @@ impl WorkspaceEngine {
             }
         };
         let abs = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
-        let rel = self.graph.to_rel_path(file_path);
+        let rel = to_workspace_rel(&self.model.root_dir, &abs);
         let text = match content_override {
             Some(c) => c.to_string(),
             None => read_text_auto(&abs).ok_or_else(|| format!("Cannot read file: {}", file_path))?,
@@ -506,8 +544,15 @@ impl WorkspaceEngine {
             .active_target()
             .map(|t| t.defines.clone())
             .unwrap_or_default();
-        let defines_map: HashMap<String, Option<String>> = active_defines.iter().cloned().collect();
-        let strict_macros = !defines_map.is_empty();
+        let mut effective_defines: HashMap<String, Option<String>> =
+            active_defines.iter().cloned().collect();
+        let strict_macros = !effective_defines.is_empty();
+        // Keep `*conf*`/`*cfg*` header defines consistent with cold-start BFS
+        for (h_rel, h_sum) in &self.summaries {
+            if is_header_path(h_rel) && is_config_header_name(h_rel) {
+                merge_non_guard_defines(&mut effective_defines, &h_sum.all_defines);
+            }
+        }
 
         // Pull in any newly `#include`d headers that are not yet indexed in `self.summaries`
         let include_dirs: Vec<PathBuf> = self
@@ -520,7 +565,8 @@ impl WorkspaceEngine {
         let mut extra_consts = self.graph.const_map.clone();
         let mut extra_var_types = self.graph.var_types.clone();
 
-        let (initial_incs, _) = extract_active_includes(&text, &defines_map, strict_macros, false);
+        let (initial_incs, _) =
+            extract_active_includes(&text, &effective_defines, strict_macros, false);
         let mut pending_hdrs: VecDeque<PathBuf> = VecDeque::new();
         let mut seen_new_keys: HashSet<String> = HashSet::new();
         for inc in initial_incs {
@@ -554,11 +600,14 @@ impl WorkspaceEngine {
                 h_mt,
                 h_sz,
                 h_chash,
-                &defines_map,
+                &effective_defines,
                 strict_macros,
                 &extra_consts,
                 &extra_var_types,
             );
+            if is_header_path(&h_rel) && is_config_header_name(&h_rel) {
+                merge_non_guard_defines(&mut effective_defines, &h_sum.all_defines);
+            }
             for (k, v) in &h_sum.const_macros {
                 extra_consts.entry(k.clone()).or_insert(*v);
             }
@@ -596,7 +645,7 @@ impl WorkspaceEngine {
             mtime_ns,
             file_size,
             chash,
-            &defines_map,
+            &effective_defines,
             strict_macros,
             &extra_consts,
             &extra_var_types,
@@ -1369,5 +1418,117 @@ int main(void) {
             WorkspaceEngine::build_from_model(model_warm, cache_warm, |_| {});
         assert_eq!(ready_warm.cache_hit_count, ready_warm.total_files);
         assert!(engine_warm.graph.nodes.values().any(|n| n.name == "extra_helper"));
+    }
+
+    #[test]
+    fn test_config_header_macro_conditional_include_survives_cold_warm_and_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("inc")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(
+            root.join("inc/usb_conf.h"),
+            "#ifndef USB_CONF_H\n#define USB_CONF_H\n#define USE_USB_OTG_FS 1\n#endif\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("inc/usb_fs.h"),
+            "#ifndef USB_FS_H\n#define USB_FS_H\nvoid usb_fs_start(void);\n#endif\n",
+        )
+        .unwrap();
+        let app_c = root.join("src/app.c");
+        fs::write(
+            &app_c,
+            r#"#include "usb_conf.h"
+#ifdef USE_USB_OTG_FS
+#include "usb_fs.h"
+#endif
+void usb_fs_start(void) {}
+int main(void) {
+#ifdef USE_USB_OTG_FS
+    usb_fs_start();
+#endif
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+
+        let cdb = serde_json::json!([{
+            "directory": root.to_string_lossy(),
+            "file": app_c.to_string_lossy(),
+            "arguments": ["arm-none-eabi-gcc", "-DMH2420", "-Iinc", "-c", "src/app.c"]
+        }]);
+        fs::write(root.join("compile_commands.json"), cdb.to_string()).unwrap();
+
+        let storage = dir.path().join("storage");
+        // 1. Cold start: `app.c` is popped BEFORE `usb_conf.h`, yet `usb_fs.h` MUST be discovered
+        let (model1, cache1, _) = WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
+        let (mut engine1, _) = WorkspaceEngine::build_from_model(model1, cache1, |_| {});
+        assert!(
+            engine1.summaries.keys().any(|k| k.ends_with("usb_fs.h")),
+            "Cold start BFS must converge and index usb_fs.h unlocked by usb_conf.h"
+        );
+        let app_summary = engine1
+            .summaries
+            .get("src/app.c")
+            .expect("src/app.c summary must exist");
+        assert!(
+            app_summary.includes.iter().any(|i| i == "usb_fs.h"),
+            "Cached src/app.c summary.includes must retain usb_fs.h"
+        );
+
+        // 2. Warm start from cache: `usb_fs.h` must still survive 100% cache hit
+        let (model2, cache2, _) = WorkspaceEngine::prepare_model(root, Some(&storage), None, None);
+        let (engine2, ready2) = WorkspaceEngine::build_from_model(model2, cache2, |_| {});
+        assert_eq!(ready2.cache_hit_count, ready2.total_files);
+        assert!(
+            engine2.summaries.keys().any(|k| k.ends_with("usb_fs.h")),
+            "Warm start cache hit must still retain usb_fs.h"
+        );
+
+        // 3. Edit `app.c` (insert blank lines above main) -> `did_change_file` keeps `USE_USB_OTG_FS`
+        //    active AND updates `entries` line_start even on fast patch!
+        let old_main_line = engine1
+            .graph
+            .entries
+            .iter()
+            .find(|e| e.name == "main")
+            .unwrap()
+            .line_start;
+        fs::write(
+            &app_c,
+            r#"#include "usb_conf.h"
+#ifdef USE_USB_OTG_FS
+#include "usb_fs.h"
+#endif
+void usb_fs_start(void) {}
+
+
+int main(void) {
+#ifdef USE_USB_OTG_FS
+    usb_fs_start();
+#endif
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        engine1.did_change_file("src/app.c", None).unwrap();
+        let new_main_line = engine1
+            .graph
+            .entries
+            .iter()
+            .find(|e| e.name == "main")
+            .unwrap()
+            .line_start;
+        assert_eq!(new_main_line, old_main_line + 2, "fast-patch must refresh entry line_start");
+        let main_node = engine1.graph.nodes.values().find(|n| n.name == "main").unwrap();
+        let fs_node = engine1.graph.nodes.values().find(|n| n.name == "usb_fs_start").unwrap();
+        assert!(
+            engine1.graph.edges.values().any(|e| e.source == main_node.id && e.target == fs_node.id),
+            "did_change_file must retain config-header macro USE_USB_OTG_FS"
+        );
     }
 }
