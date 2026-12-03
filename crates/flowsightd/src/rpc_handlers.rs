@@ -338,10 +338,10 @@ pub fn handle_request(
             transport.send_response(id, json!({ "symbols": symbols }));
         }
         "shutdown" => {
-            if let Ok(guard) = state.lock() {
-                if let Some(engine) = guard.engine.as_ref() {
-                    engine.flush_cache();
-                }
+            let engine_to_drop = state.lock().ok().and_then(|mut guard| guard.engine.take());
+            if let Some(engine) = engine_to_drop {
+                engine.flush_cache();
+                drop(engine);
             }
             transport.send_response(id, Value::Null);
             std::process::exit(0);

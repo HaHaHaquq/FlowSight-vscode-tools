@@ -1060,19 +1060,38 @@ public:
     }
 
     #[test]
-    fn test_mh242x_vcp_inline_ifdef_usbd_init_resolved() {
-        let p = Path::new(r"D:\13_JBYWorkSpace\Mh-Sdk\mcu\MH242x\software\SDK\ModuleTest\USB_Device_Examples\VCP");
-        if !p.exists() {
-            return;
-        }
+    fn test_inline_ifdef_inside_call_args_resolved_in_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/usbd_core.c"),
+            "void USBD_Init(void *dev, int core_id, void *desc) { (void)dev; (void)core_id; (void)desc; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/app.c"),
+            r#"
+extern void USBD_Init(void *dev, int core_id, void *desc);
+static int g_dev, g_desc;
+int main(void) {
+    USBD_Init(&g_dev,
+#ifdef USE_USB_OTG_HS
+              1,
+#else
+              0,
+#endif
+              &g_desc);
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+
         let tmp_cache = tempfile::tempdir().unwrap();
         let (model, cache_dir, _) =
-            WorkspaceEngine::prepare_model(p, Some(tmp_cache.path()), None, None);
-        let (engine, ready) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
-        println!(
-            "ChainAnalysis_Plugins VCP: files={} symbols={} edges={} entries={} elapsed={}ms",
-            ready.total_files, ready.total_symbols, ready.total_edges, engine.graph.entries.len(), ready.elapsed_ms
-        );
+            WorkspaceEngine::prepare_model(root, Some(tmp_cache.path()), None, None);
+        let (engine, _) = WorkspaceEngine::build_from_model(model, cache_dir, |_| {});
         let main_node = engine
             .graph
             .nodes

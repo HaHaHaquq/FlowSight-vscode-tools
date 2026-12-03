@@ -130,6 +130,7 @@ struct PendingCacheState {
     dirty_files: HashMap<String, FileSymbolSummary>,
     deadline: Option<Instant>,
     flush_now: bool,
+    in_flight: bool,
     flush_generation: u64,
     completed_generation: u64,
     shutdown: bool,
@@ -152,6 +153,7 @@ impl AsyncCacheWriter {
                 dirty_files: HashMap::new(),
                 deadline: None,
                 flush_now: false,
+                in_flight: false,
                 flush_generation: 0,
                 completed_generation: 0,
                 shutdown: false,
@@ -206,14 +208,16 @@ impl AsyncCacheWriter {
         let Ok(mut st) = lock.lock() else {
             return;
         };
-        if st.dirty_files.is_empty() && st.completed_generation >= st.flush_generation {
+        if !st.in_flight && st.dirty_files.is_empty() && st.completed_generation >= st.flush_generation {
             return;
         }
         st.flush_generation += 1;
         let target_gen = st.flush_generation;
         st.flush_now = true;
         cvar.notify_all();
-        while st.completed_generation < target_gen && !st.shutdown {
+        while (st.in_flight || !st.dirty_files.is_empty() || st.completed_generation < target_gen)
+            && !st.shutdown
+        {
             match cvar.wait_timeout(st, Duration::from_secs(5)) {
                 Ok((guard, timeout_res)) => {
                     st = guard;
@@ -236,6 +240,7 @@ impl AsyncCacheWriter {
                 loop {
                     if st.shutdown {
                         if !st.dirty_files.is_empty() {
+                            st.in_flight = true;
                             break Some((
                                 st.cache_dir.clone(),
                                 st.defines_hash,
@@ -263,6 +268,7 @@ impl AsyncCacheWriter {
                     if st.flush_now {
                         st.flush_now = false;
                         st.deadline = None;
+                        st.in_flight = true;
                         break Some((
                             st.cache_dir.clone(),
                             st.defines_hash,
@@ -275,6 +281,7 @@ impl AsyncCacheWriter {
                         let now = Instant::now();
                         if now >= dl {
                             st.deadline = None;
+                            st.in_flight = true;
                             break Some((
                                 st.cache_dir.clone(),
                                 st.defines_hash,
@@ -300,6 +307,7 @@ impl AsyncCacheWriter {
             if let Some((Some(dir), def_hash, dirty, gen, exiting)) = job {
                 let _ = save_cache_merged(&dir, def_hash, &dirty);
                 if let Ok(mut st) = lock.lock() {
+                    st.in_flight = false;
                     if st.completed_generation < gen {
                         st.completed_generation = gen;
                     }
@@ -308,6 +316,9 @@ impl AsyncCacheWriter {
                 if exiting {
                     return;
                 }
+            } else if let Ok(mut st) = lock.lock() {
+                st.in_flight = false;
+                cvar.notify_all();
             }
         }
     }
